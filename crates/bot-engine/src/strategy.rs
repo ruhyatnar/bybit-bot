@@ -16,10 +16,12 @@ use nautilus_indicators::{
     indicator::{Indicator, MovingAverage},
 };
 use nautilus_model::{
+    accounts::Account,
     data::{Bar, BarType},
     enums::{OrderSide, OrderType},
-    events::{OrderFilled, PositionClosed},
-    identifiers::{InstrumentId, StrategyId},
+    events::{OrderDenied, OrderFilled, OrderRejected, PositionClosed},
+    identifiers::{ClientOrderId, InstrumentId, StrategyId},
+    orders::Order,
     types::{Currency, Price, Quantity},
 };
 use nautilus_trading::{
@@ -31,6 +33,9 @@ const NANOS_PER_SEC: u64 = 1_000_000_000;
 const SECS_PER_DAY: u64 = 86_400;
 const BAR_SECS: u64 = 3_600;
 const MIN_QTY: f64 = 0.000_001;
+const STRATEGY_ID: &str = "EMA_RISK-001";
+/// Batas percobaan menutup posisi setelah order jual ditolak, per bar.
+const MAX_CLOSE_RETRIES: u8 = 3;
 
 pub fn stop_price(entry: f64, stop_loss_pct: f64) -> f64 {
     entry * (1.0 - stop_loss_pct)
@@ -49,6 +54,34 @@ pub fn round_qty_down(qty: f64, precision: u8, min_qty: f64) -> Option<f64> {
     let scale = 10f64.powi(i32::from(precision));
     let q = (qty * scale).floor() / scale;
     (q.is_finite() && q >= min_qty && q > 0.0).then_some(q)
+}
+
+/// Qty yang benar-benar diterima dari fill beli. Bybit spot bisa memotong fee beli dalam base.
+pub fn net_fill_qty(last_qty: f64, base_commission: f64, precision: u8) -> Option<f64> {
+    round_qty_down(last_qty - base_commission.max(0.0), precision, MIN_QTY)
+}
+
+/// Ekuitas USDT dari saldo: quote + base x harga. Sengaja tidak memakai `Portfolio::equity`,
+/// karena untuk akun Margin (adapter Bybit) unrealized PnL ikut ditambahkan sehingga posisi
+/// terhitung dua kali.
+pub fn equity_from_balances(
+    balances: impl IntoIterator<Item = (Currency, f64)>,
+    base: Currency,
+    quote: Currency,
+    close: f64,
+) -> f64 {
+    balances
+        .into_iter()
+        .map(|(c, v)| {
+            if c == quote {
+                v
+            } else if c == base {
+                v * close
+            } else {
+                0.0
+            }
+        })
+        .sum()
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -191,6 +224,7 @@ pub struct EmaRiskStrategy {
     quote: Currency,
     logic: EmaRiskLogic,
     pending_stop: Option<f64>,
+    close_retries: u8,
     journal: Rc<RefCell<Journal>>,
 }
 
@@ -205,8 +239,10 @@ impl EmaRiskStrategy {
         journal: Rc<RefCell<Journal>>,
     ) -> Self {
         let base_cfg = NautilusStrategyConfig {
-            strategy_id: Some(StrategyId::from("EMA_RISK-001")),
+            strategy_id: Some(StrategyId::from(STRATEGY_ID)),
             order_id_tag: Some("001".to_string()),
+            // Klaim order/posisi hasil rekonsiliasi agar exit dan kill switch ikut menutupnya.
+            external_order_instrument_ids: Some(vec![instrument_id]),
             ..Default::default()
         };
         Self {
@@ -217,29 +253,54 @@ impl EmaRiskStrategy {
             quote,
             logic: EmaRiskLogic::new(risk, cfg),
             pending_stop: None,
+            close_retries: 0,
             journal,
         }
     }
 
-    /// Ekuitas USDT: saldo quote + saldo base x harga terakhir. None bila akun belum ada.
+    /// None bila akun belum ada.
     fn equity(&self, close: f64) -> Option<f64> {
-        let map = self.portfolio().equity(&self.instrument_id.venue, None);
-        if map.is_empty() {
-            return None;
+        let account = self.cache().account_for_venue(&self.instrument_id.venue)?;
+        let balances = account
+            .balances_total()
+            .into_iter()
+            .map(|(c, m)| (c, m.as_f64()));
+        Some(equity_from_balances(balances, self.base, self.quote, close))
+    }
+
+    /// Order beli yang masih terbuka atau sedang dikirim dihitung sebagai posisi.
+    fn has_pending_buy(&self) -> bool {
+        let sid = StrategyId::from(STRATEGY_ID);
+        let cache = self.cache();
+        let id = Some(&self.instrument_id);
+        !cache
+            .orders_open(None, id, Some(&sid), None, Some(OrderSide::Buy))
+            .is_empty()
+            || !cache
+                .orders_inflight(None, id, Some(&sid), None, Some(OrderSide::Buy))
+                .is_empty()
+    }
+
+    /// Order ditolak bursa atau adapter. Stop atau close yang gagal berarti posisi bisa
+    /// tanpa perlindungan, jadi posisi ditutup (dengan batas percobaan per bar).
+    fn on_order_failed(&mut self, id: ClientOrderId, reason: &str) {
+        let side = self.cache().order(&id).map(|o| o.order_side());
+        if side == Some(OrderSide::Buy) {
+            log::warn!("order beli {id} gagal: {reason}");
+            self.pending_stop = None;
+            return;
         }
-        Some(
-            map.iter()
-                .map(|(c, m)| {
-                    if *c == self.quote {
-                        m.as_f64()
-                    } else if *c == self.base {
-                        m.as_f64() * close
-                    } else {
-                        0.0
-                    }
-                })
-                .sum(),
-        )
+        if self.close_retries >= MAX_CLOSE_RETRIES {
+            log::error!(
+                "order jual {id} gagal ({reason}); batas percobaan habis sampai bar berikutnya"
+            );
+            return;
+        }
+        self.close_retries += 1;
+        log::error!("order jual {id} gagal ({reason}); posisi ditutup");
+        if let Err(e) = self.flatten() {
+            log::error!("gagal menutup posisi: {e}");
+        }
     }
 
     fn flatten(&mut self) -> anyhow::Result<()> {
@@ -272,10 +333,21 @@ nautilus_strategy!(EmaRiskStrategy, {
         let Some(stop) = self.pending_stop else {
             return;
         };
+        let base_fee = event
+            .commission
+            .filter(|m| m.currency == self.base)
+            .map_or(0.0, |m| m.as_f64());
+        let Some(stop_qty) = net_fill_qty(qty, base_fee, SIZE_PRECISION) else {
+            log::error!("qty fill bersih terlalu kecil untuk stop; posisi ditutup");
+            if let Err(e) = self.flatten() {
+                log::error!("gagal menutup posisi: {e}");
+            }
+            return;
+        };
         let order = self.order().stop_market(
             self.instrument_id,
             OrderSide::Sell,
-            event.last_qty,
+            Quantity::new(stop_qty, SIZE_PRECISION),
             Price::new(stop, event.last_px.precision),
             None,
             None,
@@ -301,6 +373,14 @@ nautilus_strategy!(EmaRiskStrategy, {
 
     fn on_position_closed(&mut self, _event: PositionClosed) {
         self.journal.borrow_mut().record_close();
+    }
+
+    fn on_order_rejected(&mut self, event: OrderRejected) {
+        self.on_order_failed(event.client_order_id, event.reason.as_str());
+    }
+
+    fn on_order_denied(&mut self, event: OrderDenied) {
+        self.on_order_failed(event.client_order_id, event.reason.as_str());
     }
 });
 
@@ -330,14 +410,16 @@ impl DataActor for EmaRiskStrategy {
             log::warn!("akun belum tersedia; bar dilewati");
             return Ok(());
         };
+        self.close_retries = 0;
         let now = self.clock().timestamp_ns().as_u64();
-        let in_position = !self.portfolio().is_net_flat(&self.instrument_id);
-        let action = self
-            .logic
-            .on_bar(close, bar.ts_init.as_u64(), now, equity, in_position);
+        let in_position =
+            !self.portfolio().is_net_flat(&self.instrument_id) || self.has_pending_buy();
+        // ts_event = waktu tutup bar dari bursa; ts_init hanya waktu diterima.
+        let bar_ts = bar.ts_event.as_u64();
+        let action = self.logic.on_bar(close, bar_ts, now, equity, in_position);
         {
             let mut j = self.journal.borrow_mut();
-            j.equity.push((bar.ts_init.as_u64(), equity));
+            j.equity.push((bar_ts, equity));
             j.killed = self.logic.is_killed();
         }
         match action {
@@ -526,6 +608,27 @@ mod tests {
         assert_eq!(round_qty_down(0.123_456_9, 6, 0.000_001), Some(0.123_456));
         assert_eq!(round_qty_down(0.000_000_9, 6, 0.000_001), None);
         assert_eq!(round_qty_down(f64::NAN, 6, 0.000_001), None);
+    }
+
+    #[test]
+    fn stop_qty_excludes_base_commission() {
+        // beli 0.01 BTC, fee 0,1% dipotong dalam BTC: yang bisa dijual 0.00999
+        assert_eq!(net_fill_qty(0.01, 0.00001, 6), Some(0.00999));
+        assert_eq!(net_fill_qty(0.01, 0.0, 6), Some(0.01));
+        assert_eq!(net_fill_qty(0.000001, 0.000001, 6), None);
+    }
+
+    #[test]
+    fn equity_counts_balances_once() {
+        let (btc, usdt) = (Currency::from("BTC"), Currency::from("USDT"));
+        let eth = Currency::from("ETH");
+        let e = equity_from_balances(
+            [(usdt, 5000.0), (btc, 0.1), (eth, 3.0)],
+            btc,
+            usdt,
+            40_000.0,
+        );
+        assert!((e - 9000.0).abs() < 1e-9);
     }
 
     #[test]
