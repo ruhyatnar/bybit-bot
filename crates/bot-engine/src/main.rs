@@ -105,7 +105,8 @@ async fn main() -> anyhow::Result<()> {
         cfg.strategy.clone(),
         Rc::new(RefCell::new(Journal::default())),
     )
-    .with_state_file(&cfg.strategy.state_path);
+    .with_state_file(&cfg.strategy.state_path)
+    .with_bot_capital(cfg.strategy.bot_capital);
     node.add_strategy(strategy)?;
     node.run().await?;
     Ok(())

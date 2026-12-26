@@ -84,6 +84,30 @@ pub fn equity_from_balances(
         .sum()
 }
 
+/// Ekuitas yang dialokasikan untuk bot saat `bot_capital` disetel di akun bersama.
+///
+/// PnL bot didekati sebagai perubahan ekuitas akun sejak bar pertama
+/// (`account_equity - baseline_account_equity`), lalu dibatasi agar tidak pernah melebihi
+/// ekuitas akun aktual dan minimal 0. Mengembalikan `None` (fail-closed) bila ada input
+/// tidak berhingga, `bot_capital <= 0`, atau ekuitas awal akun di bawah `bot_capital`.
+pub fn bot_equity(
+    account_equity: f64,
+    baseline_account_equity: f64,
+    bot_capital: f64,
+) -> Option<f64> {
+    if !(account_equity.is_finite()
+        && baseline_account_equity.is_finite()
+        && bot_capital.is_finite()
+        && bot_capital > 0.0
+        && baseline_account_equity >= bot_capital)
+    {
+        return None;
+    }
+    let pnl = account_equity - baseline_account_equity;
+    let scoped = (bot_capital + pnl).min(account_equity).max(0.0);
+    scoped.is_finite().then_some(scoped)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailResponse {
     DropPendingStop,
@@ -123,6 +147,9 @@ pub struct EmaRiskLogic {
     manual_kill: bool,
     state_path: Option<PathBuf>,
     saved: Option<RiskState>,
+    bot_capital: Option<f64>,
+    baseline_account_equity: Option<f64>,
+    capital_error_logged: bool,
     fast: ExponentialMovingAverage,
     slow: ExponentialMovingAverage,
     prev_fast_above: Option<bool>,
@@ -140,6 +167,9 @@ impl EmaRiskLogic {
             manual_kill: false,
             state_path: None,
             saved: None,
+            bot_capital: None,
+            baseline_account_equity: None,
+            capital_error_logged: false,
             prev_fast_above: None,
             day: None,
         }
@@ -148,6 +178,13 @@ impl EmaRiskLogic {
     /// Simpan modal awal dan kill switch di `path` agar bertahan saat restart.
     pub fn with_state_file(mut self, path: impl Into<PathBuf>) -> Self {
         self.state_path = Some(path.into());
+        self
+    }
+
+    /// Batasi ekuitas yang dipakai `RiskGuard` ke `bot_capital` + PnL sejak bar pertama.
+    /// `None` memakai seluruh ekuitas akun (perilaku bawaan).
+    pub fn with_bot_capital(mut self, bot_capital: Option<f64>) -> Self {
+        self.bot_capital = bot_capital;
         self
     }
 
@@ -176,7 +213,8 @@ impl EmaRiskLogic {
         let (Some(path), Some(g)) = (&self.state_path, &mut self.guard) else {
             return;
         };
-        let state = g.state();
+        let mut state = g.state();
+        state.account_baseline = self.bot_capital.and(self.baseline_account_equity);
         if self.saved == Some(state) {
             return;
         }
@@ -225,28 +263,95 @@ impl EmaRiskLogic {
         }
     }
 
+    /// Saat `guard` belum dibuat karena `bot_capital` gagal, tetap hormati status kill
+    /// atau file rusak di `state_path` tanpa menimpa file tersebut.
+    fn check_saved_kill(&mut self) {
+        if self.manual_kill {
+            return;
+        }
+        let Some(p) = &self.state_path else {
+            return;
+        };
+        match RiskState::load(p) {
+            Ok(Some(s)) if s.killed => self.manual_kill = true,
+            Ok(_) => {}
+            Err(e) => {
+                log::error!("{e}; trading dihentikan");
+                self.manual_kill = true;
+            }
+        }
+    }
+
+    fn effective_equity(&mut self, account_equity: f64) -> Option<f64> {
+        let Some(cap) = self.bot_capital else {
+            return Some(account_equity);
+        };
+        if self.baseline_account_equity.is_none() {
+            // Baseline lama dipakai setelah restart; file rusak ditangani `init_guard` (kill).
+            let saved = self
+                .state_path
+                .as_ref()
+                .and_then(|p| RiskState::load(p).ok().flatten())
+                .and_then(|s| s.account_baseline);
+            self.baseline_account_equity = Some(saved.unwrap_or(account_equity));
+        }
+        let baseline = self.baseline_account_equity.unwrap_or(account_equity);
+        let scoped = bot_equity(account_equity, baseline, cap);
+        if scoped.is_none() && !self.capital_error_logged {
+            log::error!(
+                "ekuitas akun tidak valid untuk bot_capital={cap} (baseline={baseline}, sekarang={account_equity}); entry ditolak"
+            );
+            if self.guard.is_none() {
+                self.check_saved_kill();
+            }
+            self.capital_error_logged = true;
+        }
+        scoped
+    }
+
+    fn capital_rejection_reason(&self) -> &'static str {
+        match (self.baseline_account_equity, self.bot_capital) {
+            (Some(b), Some(c)) if b.is_finite() && c.is_finite() && c > 0.0 && b < c => {
+                "ekuitas akun di bawah bot_capital"
+            }
+            _ => "ekuitas bot tidak valid",
+        }
+    }
+
     fn decide(
         &mut self,
         close: f64,
         bar_ts_ns: u64,
         now_ns: u64,
-        equity: f64,
+        account_equity: f64,
         in_position: bool,
     ) -> Action {
-        if self.guard.is_none() {
-            self.guard = Some(self.init_guard(equity));
+        let equity = self.effective_equity(account_equity);
+        match equity {
+            Some(eq) => {
+                if self.guard.is_none() {
+                    self.guard = Some(self.init_guard(eq));
+                }
+                if let Some(guard) = self.guard.as_mut() {
+                    guard.set_open_positions(u32::from(in_position));
+                    let day = utc_day(bar_ts_ns);
+                    if self.day.is_some_and(|d| d != day) {
+                        guard.new_day(eq);
+                    }
+                    self.day = Some(day);
+                    guard.update_equity(eq);
+                }
+            }
+            None => {
+                // Guard sudah aktif (baseline valid), lalu ekuitas akun jadi tidak berhingga:
+                // teruskan NaN ke RiskGuard agar kill switch menyala (setara tanpa bot_capital).
+                if let Some(guard) = self.guard.as_mut() {
+                    guard.set_open_positions(u32::from(in_position));
+                    guard.update_equity(f64::NAN);
+                }
+            }
         }
-        let Some(guard) = self.guard.as_mut() else {
-            return Action::Hold;
-        };
-        guard.set_open_positions(u32::from(in_position));
-        let day = utc_day(bar_ts_ns);
-        if self.day.is_some_and(|d| d != day) {
-            guard.new_day(equity);
-        }
-        self.day = Some(day);
-        guard.update_equity(equity);
-        if guard.is_killed() {
+        if self.is_killed() {
             return if in_position {
                 Action::Flatten
             } else {
@@ -262,10 +367,13 @@ impl EmaRiskLogic {
         let above = self.fast.value() > self.slow.value();
         match self.prev_fast_above.replace(above) {
             Some(false) if above && !in_position => {
+                let (Some(guard), Some(eq)) = (self.guard.as_mut(), equity) else {
+                    return Action::Rejected(self.capital_rejection_reason());
+                };
                 let stop = stop_price(close, self.cfg.stop_loss_pct);
                 let max_age = self.cfg.max_data_age_intervals * BAR_SECS;
                 let age = data_age_secs(bar_ts_ns, now_ns);
-                match guard.check_entry(equity, close, stop, age, max_age) {
+                match guard.check_entry(eq, close, stop, age, max_age) {
                     Decision::Allow { qty } => Action::Enter { qty, stop },
                     Decision::Reject(why) => Action::Rejected(why),
                 }
@@ -349,6 +457,12 @@ impl EmaRiskStrategy {
     /// Lihat [`EmaRiskLogic::with_state_file`]. Untuk demo/testnet/live; backtest tanpa ini.
     pub fn with_state_file(mut self, path: impl Into<PathBuf>) -> Self {
         self.logic = self.logic.with_state_file(path);
+        self
+    }
+
+    /// Lihat [`EmaRiskLogic::with_bot_capital`]. Untuk demo/testnet/live; backtest tanpa ini.
+    pub fn with_bot_capital(mut self, bot_capital: Option<f64>) -> Self {
+        self.logic = self.logic.with_bot_capital(bot_capital);
         self
     }
 
@@ -548,7 +662,8 @@ impl DataActor for EmaRiskStrategy {
     }
 
     fn on_reset(&mut self) -> anyhow::Result<()> {
-        let mut logic = EmaRiskLogic::new(self.logic.risk, self.logic.cfg.clone());
+        let mut logic = EmaRiskLogic::new(self.logic.risk, self.logic.cfg.clone())
+            .with_bot_capital(self.logic.bot_capital);
         if let Some(p) = self.logic.state_path.take() {
             logic = logic.with_state_file(p);
         }
@@ -823,5 +938,184 @@ mod tests {
         assert_eq!(utc_day(day), 1);
         assert_eq!(data_age_secs(10 * NANOS_PER_SEC, 15 * NANOS_PER_SEC), 5);
         assert_eq!(data_age_secs(15 * NANOS_PER_SEC, 10 * NANOS_PER_SEC), 0);
+    }
+
+    #[test]
+    fn bot_equity_tracks_profit_and_loss_from_baseline() {
+        assert_eq!(bot_equity(10_000.0, 10_000.0, 1_000.0), Some(1_000.0));
+        assert_eq!(bot_equity(10_250.0, 10_000.0, 1_000.0), Some(1_250.0));
+        assert_eq!(bot_equity(9_920.0, 10_000.0, 1_000.0), Some(920.0));
+        // rugi melebihi modal bot: dibatasi minimal 0
+        assert_eq!(bot_equity(8_500.0, 10_000.0, 1_000.0), Some(0.0));
+    }
+
+    #[test]
+    fn bot_equity_caps_at_account_equity() {
+        assert_eq!(bot_equity(800.0, 1_000.0, 1_000.0), Some(800.0));
+        // Tanpa cap, `10_000.0 + (0.1 - 10_000.0)` menghasilkan > 0.1 karena pembulatan f64.
+        let capped = bot_equity(0.1, 10_000.0, 10_000.0).unwrap();
+        assert!(capped <= 0.1 && (capped - 0.1).abs() < 1e-12, "{capped}");
+        assert_eq!(bot_equity(-50.0, 1_000.0, 1_000.0), Some(0.0));
+    }
+
+    #[test]
+    fn bot_equity_fails_closed_when_below_capital_or_invalid() {
+        assert_eq!(bot_equity(999.0, 999.0, 1_000.0), None);
+        assert_eq!(bot_equity(1_500.0, 500.0, 1_000.0), None);
+        assert_eq!(bot_equity(f64::NAN, 10_000.0, 1_000.0), None);
+        assert_eq!(bot_equity(10_000.0, f64::NAN, 1_000.0), None);
+        assert_eq!(bot_equity(10_000.0, 10_000.0, f64::NAN), None);
+        assert_eq!(bot_equity(f64::INFINITY, 10_000.0, 1_000.0), None);
+        assert_eq!(bot_equity(10_000.0, f64::INFINITY, 1_000.0), None);
+        assert_eq!(bot_equity(10_000.0, 10_000.0, 0.0), None);
+        assert_eq!(bot_equity(10_000.0, 10_000.0, -100.0), None);
+    }
+
+    #[test]
+    fn bot_capital_scopes_position_size_and_risk_limits() {
+        // Akun 10.000 USDT tapi modal bot 1.000 USDT: ukuran posisi ikut 1.000 USDT.
+        let mut l = EmaRiskLogic::new(risk(), cfg()).with_bot_capital(Some(1_000.0));
+        let acts = feed(&mut l, &DOWN_THEN_UP, 10_000.0, false);
+        let Action::Enter { qty, stop } = acts[6] else {
+            panic!("{acts:?}");
+        };
+        let expected = RiskGuard::new(risk(), 1_000.0).position_size(1_000.0, 110.0, stop);
+        assert!((qty - expected).abs() < 1e-12);
+
+        // Rugi 30 USDT (0,3% akun, tapi 3% dari bot_capital): ditolak batas rugi harian (2%).
+        let mut l = EmaRiskLogic::new(risk(), cfg()).with_bot_capital(Some(1_000.0));
+        feed(&mut l, &DOWN_THEN_UP[..6], 10_000.0, false);
+        let ts = T0 + 6 * H;
+        assert_eq!(
+            l.on_bar(110.0, ts, ts, 9_970.0, false),
+            Action::Rejected("batas rugi harian tercapai")
+        );
+        assert!(!l.is_killed());
+
+        // Rugi 110 USDT (1,1% akun, tapi 11% dari bot_capital): memicu kill switch (10%).
+        assert_eq!(
+            l.on_bar(110.0, ts + H, ts + H, 9_890.0, true),
+            Action::Flatten
+        );
+        assert!(l.is_killed());
+    }
+
+    #[test]
+    fn bot_capital_tracks_profit_after_baseline() {
+        let mut l = EmaRiskLogic::new(risk(), cfg()).with_bot_capital(Some(1_000.0));
+        feed(&mut l, &DOWN_THEN_UP[..6], 10_000.0, false);
+        let ts = T0 + 6 * H;
+        // Profit +500 USDT sejak bar pertama -> ekuitas bot menjadi 1.500 USDT.
+        let Action::Enter { qty, stop } = l.on_bar(110.0, ts, ts, 10_500.0, false) else {
+            panic!("seharusnya Enter");
+        };
+        let expected = RiskGuard::new(risk(), 1_000.0).position_size(1_500.0, 110.0, stop);
+        assert!((qty - expected).abs() < 1e-12);
+    }
+
+    #[test]
+    fn bot_capital_none_matches_default_behavior() {
+        let mut a = EmaRiskLogic::new(risk(), cfg());
+        let mut b = EmaRiskLogic::new(risk(), cfg()).with_bot_capital(None);
+        assert_eq!(
+            feed(&mut a, &DOWN_THEN_UP, 10_000.0, false),
+            feed(&mut b, &DOWN_THEN_UP, 10_000.0, false)
+        );
+    }
+
+    #[test]
+    fn bot_capital_above_account_refuses_entries_but_keeps_exit_and_flatten() {
+        let mut l = EmaRiskLogic::new(risk(), cfg()).with_bot_capital(Some(1_000.0));
+        // Baseline bar pertama 500 < 1000: semua entry ditolak walau ekuitas nanti naik.
+        let acts = feed(&mut l, &DOWN_THEN_UP[..6], 500.0, false);
+        assert!(acts.iter().all(|a| *a == Action::Hold));
+        let ts = T0 + 6 * H;
+        assert_eq!(
+            l.on_bar(110.0, ts, ts, 2_000.0, false),
+            Action::Rejected("ekuitas akun di bawah bot_capital")
+        );
+        // Posisi yang sudah ada tetap bisa exit saat cross down.
+        let mut exited = false;
+        for (i, p) in [120.0, 100.0, 80.0].iter().enumerate() {
+            let t = ts + (i as u64 + 1) * H;
+            if l.on_bar(*p, t, t, 500.0, true) == Action::Exit {
+                exited = true;
+            }
+        }
+        assert!(exited, "posisi terbuka harus tetap bisa exit");
+        // Manual kill tetap mem-flatten posisi terbuka.
+        l.kill();
+        assert_eq!(
+            l.on_bar(80.0, ts + 5 * H, ts + 5 * H, 500.0, true),
+            Action::Flatten
+        );
+    }
+
+    #[test]
+    fn bot_capital_shortfall_honors_saved_kill_without_overwriting_state() {
+        let dir = state_dir("capital-shortfall");
+        let path = dir.join("risk.toml");
+
+        // State tersimpan belum killed: shortfall tidak boleh menimpa file state.
+        let alive = RiskState {
+            start_equity: 1_000.0,
+            killed: false,
+            account_baseline: None,
+        };
+        alive.save(&path).unwrap();
+        let mut l = EmaRiskLogic::new(risk(), cfg())
+            .with_state_file(&path)
+            .with_bot_capital(Some(1_000.0));
+        let acts = feed(&mut l, &DOWN_THEN_UP, 500.0, false);
+        assert!(!acts.iter().any(|a| matches!(a, Action::Enter { .. })));
+        assert_eq!(RiskState::load(&path).unwrap(), Some(alive));
+
+        // State tersimpan sudah killed: posisi terbuka tetap harus di-flatten.
+        let dead = RiskState {
+            start_equity: 1_000.0,
+            killed: true,
+            account_baseline: None,
+        };
+        dead.save(&path).unwrap();
+        let mut l = EmaRiskLogic::new(risk(), cfg())
+            .with_state_file(&path)
+            .with_bot_capital(Some(1_000.0));
+        assert_eq!(l.on_bar(100.0, T0, T0, 500.0, true), Action::Flatten);
+        assert!(l.is_killed());
+        assert_eq!(RiskState::load(&path).unwrap(), Some(dead));
+
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn bot_capital_drawdown_survives_restart() {
+        let dir = state_dir("capital-restart");
+        let path = dir.join("risk.toml");
+        let mk = || {
+            EmaRiskLogic::new(risk(), cfg())
+                .with_state_file(&path)
+                .with_bot_capital(Some(1_000.0))
+        };
+        let mut l = mk();
+        feed(&mut l, &[100.0], 10_000.0, false);
+        feed(&mut l, &[100.0], 9_950.0, false);
+        assert!(!l.is_killed());
+        // restart setelah rugi 50; lalu rugi lagi 60 -> total 110 = 11% dari modal bot -> kill.
+        // Tanpa baseline tersimpan, ekuitas bot kembali ke 1000 dan rugi baru dihitung 6%.
+        let mut l = mk();
+        feed(&mut l, &[100.0], 9_950.0, false);
+        assert!(!l.is_killed());
+        feed(&mut l, &[100.0], 9_890.0, false);
+        assert!(l.is_killed());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn bot_capital_nan_after_start_triggers_kill() {
+        let mut l = EmaRiskLogic::new(risk(), cfg()).with_bot_capital(Some(1_000.0));
+        feed(&mut l, &DOWN_THEN_UP[..6], 10_000.0, false);
+        let ts = T0 + 6 * H;
+        assert_eq!(l.on_bar(110.0, ts, ts, f64::NAN, true), Action::Flatten);
+        assert!(l.is_killed());
     }
 }

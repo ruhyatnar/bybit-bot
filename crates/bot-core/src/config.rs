@@ -39,6 +39,10 @@ pub struct StrategyConfig {
     pub data_path: String,
     /// File state RiskGuard (modal awal, kill switch) untuk demo/testnet/live. Tidak dipakai backtest.
     pub state_path: String,
+    /// Batas modal bot (USDT) untuk demo/testnet/live agar dana pribadi di akun sama tidak terhitung.
+    /// Kosong = pakai seluruh ekuitas akun (perilaku bawaan).
+    #[serde(default)]
+    pub bot_capital: Option<f64>,
 }
 
 impl Default for StrategyConfig {
@@ -51,6 +55,7 @@ impl Default for StrategyConfig {
             initial_balance: 10_000.0,
             data_path: "data/BTCUSDT_1h.csv".into(),
             state_path: "state/risk_state.toml".into(),
+            bot_capital: None,
         }
     }
 }
@@ -135,6 +140,13 @@ impl BotConfig {
         if s.max_data_age_intervals == 0 {
             return Err(ConfigError::Strategy("max_data_age_intervals minimal 1"));
         }
+        if let Some(cap) = s.bot_capital
+            && !(cap.is_finite() && cap > 0.0)
+        {
+            return Err(ConfigError::Strategy(
+                "bot_capital harus bilangan berhingga > 0",
+            ));
+        }
         Ok(())
     }
 
@@ -218,5 +230,34 @@ mod tests {
             BotConfig::from_toml_str(&s),
             Err(ConfigError::Risk(_))
         ));
+    }
+
+    #[test]
+    fn bot_capital_optional_and_valid() {
+        let cfg = BotConfig::from_toml_str(EXAMPLE).unwrap();
+        assert_eq!(cfg.strategy.bot_capital, None);
+
+        let s = format!("{EXAMPLE}\nbot_capital = 500.0\n");
+        let cfg = BotConfig::from_toml_str(&s).unwrap();
+        assert_eq!(cfg.strategy.bot_capital, Some(500.0));
+    }
+
+    #[test]
+    fn rejects_invalid_bot_capital() {
+        for raw in ["0.0", "-100.0", "nan", "inf", "-inf"] {
+            let s = format!("{EXAMPLE}\nbot_capital = {raw}\n");
+            assert!(
+                matches!(BotConfig::from_toml_str(&s), Err(ConfigError::Strategy(_))),
+                "toml bot_capital = {raw}"
+            );
+        }
+        for val in [0.0, -0.01, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut cfg = BotConfig::from_toml_str(EXAMPLE).unwrap();
+            cfg.strategy.bot_capital = Some(val);
+            assert!(
+                matches!(cfg.validate(), Err(ConfigError::Strategy(_))),
+                "validate bot_capital = {val}"
+            );
+        }
     }
 }

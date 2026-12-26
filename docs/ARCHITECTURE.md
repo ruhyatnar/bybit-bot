@@ -62,6 +62,9 @@ bawaan, dan nilai tak masuk akal ditolak saat konfigurasi dimuat.
 | `initial_balance` | 10000.0 | Modal awal backtest (USDT); harus > 0 |
 | `data_path` | `data/BTCUSDT_1h.csv` | CSV dari `research/fetch_klines.py` (kolom `ts,open,high,low,close,volume`, ts dalam ms) |
 | `state_path` | `state/risk_state.toml` | Modal awal dan status kill switch RiskGuard (demo/testnet/live), bertahan saat restart. File rusak atau tidak bisa ditulis = trading berhenti. Hapus hanya untuk sengaja mereset batas risiko. |
+| `bot_capital` | *(kosong)* | Opsional (demo/testnet/live); modal bot dalam USDT agar dana pribadi di akun yang sama tidak membesar-besarkan batas risiko (`> 0` dan berhingga). Jika diisi, ekuitas yang masuk ke `RiskGuard` dibatasi ke `min(ekuitas_akun, bot_capital + (ekuitas_akun - ekuitas_bar_pertama))` (minimal 0), dan semua entry ditolak jika ekuitas awal akun < `bot_capital`. Tidak dipakai backtest. |
+
+> **Rekomendasi subaccount:** `bot_capital` adalah pengaman tambahan untuk akun bersama, tetapi deposit/penarikan dana pribadi tetap terbaca sebagai PnL bot karena PnL dihitung dari selisih ekuitas akun. Ekuitas akun pada bar pertama ikut disimpan di `state_path`, jadi restart tidak mereset drawdown. Untuk isolasi penuh, tetap disarankan memakai **subaccount Bybit khusus bot**.
 
 ## Status hukum (dicatat 26 Des 2026)
 

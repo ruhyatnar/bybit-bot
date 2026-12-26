@@ -22,3 +22,7 @@ data_path = "data/BTCUSDT_1h.csv"   # CSV dari research/fetch_klines.py
 # Modal awal dan status kill switch disimpan di sini agar tidak reset saat restart.
 # Hapus file ini hanya bila sengaja memulai ulang batas risiko.
 state_path = "state/risk_state.toml"
+# Opsional (demo/testnet/live): batas modal bot (USDT) jika akun dipakai bersama dana pribadi.
+# Kosongkan untuk memakai seluruh ekuitas akun. Untuk isolasi penuh, tetap disarankan memakai
+# subaccount Bybit khusus bot. Jika ekuitas awal akun < bot_capital, bot menolak semua entry.
+# bot_capital = 1000.0

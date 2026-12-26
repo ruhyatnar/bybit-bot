@@ -11,6 +11,10 @@ use crate::config::RiskConfig;
 pub struct RiskState {
     pub start_equity: f64,
     pub killed: bool,
+    /// Ekuitas akun saat bot mulai, dipakai engine bila `bot_capital` aktif. Tanpa ini,
+    /// restart membuat ekuitas bot kembali ke `bot_capital` penuh dan drawdown ter-reset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_baseline: Option<f64>,
 }
 
 impl RiskState {
@@ -78,6 +82,7 @@ impl RiskGuard {
         RiskState {
             start_equity: self.start_equity,
             killed: self.killed,
+            account_baseline: None,
         }
     }
 
@@ -287,7 +292,8 @@ mod tests {
             s,
             RiskState {
                 start_equity: 1000.0,
-                killed: false
+                killed: false,
+                account_baseline: None,
             }
         );
         // restart di 950: rugi 10% tetap dihitung dari 1000, bukan dari 950
@@ -306,6 +312,7 @@ mod tests {
         let s = RiskState {
             start_equity: 1234.5,
             killed: true,
+            account_baseline: Some(50_000.0),
         };
         s.save(&path).unwrap();
         assert_eq!(RiskState::load(&path).unwrap(), Some(s));
