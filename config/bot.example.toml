@@ -1,0 +1,21 @@
+# Salin ke config/bot.toml lalu sesuaikan. Jangan taruh kunci API di file ini.
+# mode: "backtest", "demo", "testnet", atau "live".
+# "live" juga butuh LIVE_TRADING_ENABLED=true di lingkungan, dan sebaiknya baru dipakai di Fase 4.
+mode = "demo"
+symbol = "BTCUSDT"
+timeframe = "1h"
+
+[risk]
+risk_per_trade = 0.005      # 0,5% saldo per trade
+max_daily_loss = 0.02       # berhenti buka posisi baru jika rugi 2% hari itu
+max_total_drawdown = 0.10   # kill switch di rugi 10% dari modal awal bot
+max_open_positions = 1
+fee_rate = 0.001            # Bybit spot non-VIP: 0,1% per order
+
+[strategy]
+ema_fast = 20                       # EMA cepat (jumlah bar)
+ema_slow = 50                       # EMA lambat; harus lebih besar dari ema_fast
+stop_loss_pct = 0.02                # stop-loss 2% di bawah harga masuk
+max_data_age_intervals = 2          # bar lebih tua dari 2 interval = data basi, tanpa entry
+initial_balance = 10000.0           # modal awal backtest (USDT)
+data_path = "data/BTCUSDT_1h.csv"   # CSV dari research/fetch_klines.py

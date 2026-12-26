@@ -1,0 +1,4 @@
+[toolchain]
+# NautilusTrader 0.71.0 meminta Rust stabil terbaru (1.100.1 per 26 Des 2026).
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]

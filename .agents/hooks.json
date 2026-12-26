@@ -1,0 +1,16 @@
+{
+  "secret-and-command-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "read_file|view_file|edit_file|write_file|replace_file_content|multi_replace_file_content|run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 guard.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

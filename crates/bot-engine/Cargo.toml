@@ -1,0 +1,22 @@
+[package]
+name = "bot-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# NautilusTrader berlisensi LGPL-3.0. Versi dikunci persis karena API Rust-nya masih berubah.
+[dependencies]
+bot-core = { path = "../bot-core" }
+nautilus-bybit = "=0.71.0"
+nautilus-live = { version = "=0.71.0", features = ["node"] }
+nautilus-trading = "=0.71.0"
+nautilus-model = "=0.71.0"
+nautilus-common = "=0.71.0"
+nautilus-backtest = "=0.71.0"
+nautilus-execution = "=0.71.0"
+nautilus-indicators = "=0.71.0"
+nautilus-core = "=0.71.0"
+rust_decimal = "1"
+log = "0.4"
+anyhow.workspace = true
+tokio.workspace = true

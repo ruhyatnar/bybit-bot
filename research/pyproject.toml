@@ -1,0 +1,21 @@
+[project]
+name = "bybit-bot-research"
+version = "0.1.0"
+description = "Lab riset: fitur, model ML, dan ekspor ONNX untuk bot Bybit"
+requires-python = ">=3.12,<3.15"
+dependencies = [
+    "polars>=1.30",
+    "numpy>=2.0",
+    "scikit-learn>=1.6",
+    "lightgbm>=4.6",
+    "optuna>=4.0",
+    "onnx>=1.17",
+    "onnxmltools>=1.13",
+    "onnxruntime>=1.20",
+]
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.uv]
+package = false

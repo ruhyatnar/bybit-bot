@@ -1,0 +1,19 @@
+/target
+.env
+.env.local
+config/bot.toml
+data/*
+!data/.gitkeep
+models/*
+!models/.gitkeep
+research/.venv/
+__pycache__/
+.pytest_cache/
+
+# State alat lokal
+.codegraph/
+.playwright/
+.claude/settings.local.json
+.claude/backup/
+setup_agents_umum-*.py
+test_setup_agents_umum-*.py

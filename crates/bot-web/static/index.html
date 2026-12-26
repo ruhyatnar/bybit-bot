@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="id">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Bot Bybit</title>
+<style>body{font-family:system-ui,sans-serif;max-width:640px;margin:2rem auto;padding:0 1rem}code{background:#eee;padding:2px 4px}</style></head>
+<body>
+<h1>Bot Bybit</h1>
+<p>Status: <span id="s">memuat…</span></p>
+<p>Halaman sementara. Fase 2 menggantinya dengan dashboard Leptos.</p>
+<script>
+fetch('/api/status').then(r=>r.json()).then(d=>{document.getElementById('s').textContent=
+ `mode ${d.mode}, ${d.symbol} ${d.timeframe}, live: ${d.live_trading?'YA':'tidak'}`})
+.catch(()=>{document.getElementById('s').textContent='tidak terhubung'});
+</script>
+</body></html>
