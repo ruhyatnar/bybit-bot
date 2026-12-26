@@ -61,6 +61,7 @@ bawaan, dan nilai tak masuk akal ditolak saat konfigurasi dimuat.
 | `max_data_age_intervals` | 2 | Bar lebih tua dari ini (x interval) tidak boleh dipakai masuk; minimal 1 |
 | `initial_balance` | 10000.0 | Modal awal backtest (USDT); harus > 0 |
 | `data_path` | `data/BTCUSDT_1h.csv` | CSV dari `research/fetch_klines.py` (kolom `ts,open,high,low,close,volume`, ts dalam ms) |
+| `state_path` | `state/risk_state.toml` | Modal awal dan status kill switch RiskGuard (demo/testnet/live), bertahan saat restart. File rusak atau tidak bisa ditulis = trading berhenti. Hapus hanya untuk sengaja mereset batas risiko. |
 
 ## Status hukum (dicatat 26 Des 2026)
 

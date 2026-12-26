@@ -1,5 +1,44 @@
 //! Pengaman risiko. Semua order harus lewat sini sebelum dikirim ke bursa.
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
 use crate::config::RiskConfig;
+
+/// Bagian `RiskGuard` yang harus bertahan saat restart, supaya batas drawdown total dan
+/// kill switch tidak bisa direset dengan me-restart bot.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RiskState {
+    pub start_equity: f64,
+    pub killed: bool,
+}
+
+impl RiskState {
+    /// `Ok(None)` bila file belum ada. File rusak adalah error, bukan state kosong.
+    pub fn load(path: impl AsRef<Path>) -> Result<Option<Self>, String> {
+        let path = path.as_ref();
+        match std::fs::read_to_string(path) {
+            Ok(s) => toml::from_str(&s)
+                .map(Some)
+                .map_err(|e| format!("state risiko rusak di {}: {e}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("gagal membaca {}: {e}", path.display())),
+        }
+    }
+
+    /// Tulis ke file sementara lalu rename, supaya crash di tengah tidak meninggalkan file setengah.
+    pub fn save(&self, path: impl AsRef<Path>) -> Result<(), String> {
+        let path = path.as_ref();
+        let err = |e: &dyn std::fmt::Display| format!("gagal menyimpan {}: {e}", path.display());
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir).map_err(|e| err(&e))?;
+        }
+        let text = toml::to_string(self).map_err(|e| err(&e))?;
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, text).map_err(|e| err(&e))?;
+        std::fs::rename(&tmp, path).map_err(|e| err(&e))
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Decision {
@@ -24,6 +63,21 @@ impl RiskGuard {
             day_start_equity: equity,
             open_positions: 0,
             killed: false,
+        }
+    }
+
+    /// Lanjutkan dari state tersimpan. Modal awal tetap yang lama; awal hari = ekuitas sekarang.
+    pub fn restore(cfg: RiskConfig, state: RiskState, equity: f64) -> Self {
+        let mut g = Self::new(cfg, state.start_equity);
+        g.day_start_equity = equity;
+        g.killed = state.killed;
+        g
+    }
+
+    pub fn state(&self) -> RiskState {
+        RiskState {
+            start_equity: self.start_equity,
+            killed: self.killed,
         }
     }
 
@@ -222,6 +276,42 @@ mod tests {
             g.check_entry(1000.0, 100.0, 105.0, 0, 60),
             Decision::Reject("stop tidak valid")
         );
+    }
+
+    #[test]
+    fn restore_keeps_start_equity_and_kill() {
+        let mut g = RiskGuard::new(cfg(), 1000.0);
+        g.update_equity(950.0);
+        let s = g.state();
+        assert_eq!(
+            s,
+            RiskState {
+                start_equity: 1000.0,
+                killed: false
+            }
+        );
+        // restart di 950: rugi 10% tetap dihitung dari 1000, bukan dari 950
+        let mut g = RiskGuard::restore(cfg(), s, 950.0);
+        g.update_equity(900.0);
+        assert!(g.is_killed());
+        let g = RiskGuard::restore(cfg(), g.state(), 2000.0);
+        assert!(g.is_killed());
+    }
+
+    #[test]
+    fn state_file_roundtrip_and_corrupt() {
+        let dir = std::env::temp_dir().join(format!("bot-core-state-{}", std::process::id()));
+        let path = dir.join("sub/risk_state.toml");
+        assert_eq!(RiskState::load(&path).unwrap(), None);
+        let s = RiskState {
+            start_equity: 1234.5,
+            killed: true,
+        };
+        s.save(&path).unwrap();
+        assert_eq!(RiskState::load(&path).unwrap(), Some(s));
+        std::fs::write(&path, "start_equity = \"rusak\"").unwrap();
+        assert!(RiskState::load(&path).is_err());
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

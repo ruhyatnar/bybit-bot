@@ -30,8 +30,8 @@ Tujuan: strategi EMA cross milik sendiri di NautilusTrader yang memanggil `RiskG
 ## Fase 2 — Demo trading, dashboard, dan pemantauan
 
 - [ ] `docker compose up -d` (PostgreSQL + Grafana) dan migrasi sqlx untuk tabel order, posisi, audit.
-- [ ] Simpan status kill switch dan modal awal `RiskGuard` ke DB dan muat saat start. Saat ini restart
-      mereset keduanya, sehingga batas drawdown total bisa terlewati lewat restart. Wajib sebelum demo 4 minggu.
+- [x] Status kill switch dan modal awal `RiskGuard` bertahan saat restart (file `state_path`, ditulis atomik).
+- [ ] Salin state risiko itu ke DB untuk audit dan dashboard; file tetap sumber utama engine.
 - [ ] `bot-web`: login sederhana, halaman status, posisi, PnL, log trade, tombol kill switch dengan konfirmasi.
 - [ ] Frontend Leptos (`cargo-leptos`) dengan grafik TradingView Lightweight Charts lewat JS interop.
 - [ ] Notifikasi Telegram (teloxide): heartbeat tiap jam, setiap order, error, kill switch.

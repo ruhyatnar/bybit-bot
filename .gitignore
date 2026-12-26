@@ -5,6 +5,7 @@ config/bot.toml
 data/*
 !data/.gitkeep
 models/*
+state/
 !models/.gitkeep
 research/.venv/
 __pycache__/

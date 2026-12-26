@@ -19,3 +19,6 @@ stop_loss_pct = 0.02                # stop-loss 2% di bawah harga masuk
 max_data_age_intervals = 2          # bar lebih tua dari 2 interval = data basi, tanpa entry
 initial_balance = 10000.0           # modal awal backtest (USDT)
 data_path = "data/BTCUSDT_1h.csv"   # CSV dari research/fetch_klines.py
+# Modal awal dan status kill switch disimpan di sini agar tidak reset saat restart.
+# Hapus file ini hanya bila sengaja memulai ulang batas risiko.
+state_path = "state/risk_state.toml"

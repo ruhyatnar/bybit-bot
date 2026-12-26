@@ -3,12 +3,12 @@
 //! Keputusan ada di [`EmaRiskLogic`] (murni, diuji tanpa engine). [`EmaRiskStrategy`] hanya
 //! menerjemahkan keputusan itu menjadi order NautilusTrader.
 
-use std::{cell::RefCell, fmt::Debug, rc::Rc};
+use std::{cell::RefCell, fmt::Debug, path::PathBuf, rc::Rc};
 
 use crate::data::SIZE_PRECISION;
 use bot_core::{
     config::{RiskConfig, StrategyConfig},
-    risk::{Decision, RiskGuard},
+    risk::{Decision, RiskGuard, RiskState},
 };
 use nautilus_common::actor::DataActor;
 use nautilus_indicators::{
@@ -84,6 +84,23 @@ pub fn equity_from_balances(
         .sum()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailResponse {
+    DropPendingStop,
+    Flatten,
+    GiveUp,
+}
+
+/// Respons atas order yang ditolak bursa/adapter. Sisi tak diketahui diperlakukan sebagai jual,
+/// karena salah menutup lebih aman daripada posisi tanpa stop.
+pub fn failed_order_response(side: Option<OrderSide>, close_retries: u8) -> FailResponse {
+    match side {
+        Some(OrderSide::Buy) => FailResponse::DropPendingStop,
+        _ if close_retries >= MAX_CLOSE_RETRIES => FailResponse::GiveUp,
+        _ => FailResponse::Flatten,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     Hold,
@@ -104,6 +121,8 @@ pub struct EmaRiskLogic {
     cfg: StrategyConfig,
     guard: Option<RiskGuard>,
     manual_kill: bool,
+    state_path: Option<PathBuf>,
+    saved: Option<RiskState>,
     fast: ExponentialMovingAverage,
     slow: ExponentialMovingAverage,
     prev_fast_above: Option<bool>,
@@ -119,8 +138,55 @@ impl EmaRiskLogic {
             cfg,
             guard: None,
             manual_kill: false,
+            state_path: None,
+            saved: None,
             prev_fast_above: None,
             day: None,
+        }
+    }
+
+    /// Simpan modal awal dan kill switch di `path` agar bertahan saat restart.
+    pub fn with_state_file(mut self, path: impl Into<PathBuf>) -> Self {
+        self.state_path = Some(path.into());
+        self
+    }
+
+    fn init_guard(&self, equity: f64) -> RiskGuard {
+        let mut g = match &self.state_path {
+            None => RiskGuard::new(self.risk, equity),
+            Some(p) => match RiskState::load(p) {
+                Ok(Some(s)) => RiskGuard::restore(self.risk, s, equity),
+                Ok(None) => RiskGuard::new(self.risk, equity),
+                Err(e) => {
+                    log::error!("{e}; trading dihentikan");
+                    let mut g = RiskGuard::new(self.risk, equity);
+                    g.kill();
+                    g
+                }
+            },
+        };
+        if self.manual_kill {
+            g.kill();
+        }
+        g
+    }
+
+    /// Tulis state bila berubah. Gagal menyimpan = kill, karena batas risiko tidak bisa dijamin.
+    fn persist(&mut self) {
+        let (Some(path), Some(g)) = (&self.state_path, &mut self.guard) else {
+            return;
+        };
+        let state = g.state();
+        if self.saved == Some(state) {
+            return;
+        }
+        match state.save(path) {
+            Ok(()) => self.saved = Some(state),
+            Err(e) => {
+                log::error!("{e}; trading dihentikan");
+                g.kill();
+                // state killed tetap dicoba lagi di bar berikutnya
+            }
         }
     }
 
@@ -129,6 +195,7 @@ impl EmaRiskLogic {
         if let Some(g) = &mut self.guard {
             g.kill();
         }
+        self.persist();
     }
 
     pub fn is_killed(&self) -> bool {
@@ -144,13 +211,34 @@ impl EmaRiskLogic {
         equity: f64,
         in_position: bool,
     ) -> Action {
-        let guard = self.guard.get_or_insert_with(|| {
-            let mut g = RiskGuard::new(self.risk, equity);
-            if self.manual_kill {
-                g.kill();
+        let action = self.decide(close, bar_ts_ns, now_ns, equity, in_position);
+        self.persist();
+        match action {
+            Action::Enter { .. } | Action::Exit if self.is_killed() => {
+                if in_position {
+                    Action::Flatten
+                } else {
+                    Action::Hold
+                }
             }
-            g
-        });
+            a => a,
+        }
+    }
+
+    fn decide(
+        &mut self,
+        close: f64,
+        bar_ts_ns: u64,
+        now_ns: u64,
+        equity: f64,
+        in_position: bool,
+    ) -> Action {
+        if self.guard.is_none() {
+            self.guard = Some(self.init_guard(equity));
+        }
+        let Some(guard) = self.guard.as_mut() else {
+            return Action::Hold;
+        };
         guard.set_open_positions(u32::from(in_position));
         let day = utc_day(bar_ts_ns);
         if self.day.is_some_and(|d| d != day) {
@@ -258,6 +346,12 @@ impl EmaRiskStrategy {
         }
     }
 
+    /// Lihat [`EmaRiskLogic::with_state_file`]. Untuk demo/testnet/live; backtest tanpa ini.
+    pub fn with_state_file(mut self, path: impl Into<PathBuf>) -> Self {
+        self.logic = self.logic.with_state_file(path);
+        self
+    }
+
     /// None bila akun belum ada.
     fn equity(&self, close: f64) -> Option<f64> {
         let account = self.cache().account_for_venue(&self.instrument_id.venue)?;
@@ -285,21 +379,21 @@ impl EmaRiskStrategy {
     /// tanpa perlindungan, jadi posisi ditutup (dengan batas percobaan per bar).
     fn on_order_failed(&mut self, id: ClientOrderId, reason: &str) {
         let side = self.cache().order(&id).map(|o| o.order_side());
-        if side == Some(OrderSide::Buy) {
-            log::warn!("order beli {id} gagal: {reason}");
-            self.pending_stop = None;
-            return;
-        }
-        if self.close_retries >= MAX_CLOSE_RETRIES {
-            log::error!(
+        match failed_order_response(side, self.close_retries) {
+            FailResponse::DropPendingStop => {
+                log::warn!("order beli {id} gagal: {reason}");
+                self.pending_stop = None;
+            }
+            FailResponse::GiveUp => log::error!(
                 "order jual {id} gagal ({reason}); batas percobaan habis sampai bar berikutnya"
-            );
-            return;
-        }
-        self.close_retries += 1;
-        log::error!("order jual {id} gagal ({reason}); posisi ditutup");
-        if let Err(e) = self.flatten() {
-            log::error!("gagal menutup posisi: {e}");
+            ),
+            FailResponse::Flatten => {
+                self.close_retries += 1;
+                log::error!("order jual {id} gagal ({reason}); posisi ditutup");
+                if let Err(e) = self.flatten() {
+                    log::error!("gagal menutup posisi: {e}");
+                }
+            }
         }
     }
 
@@ -454,7 +548,11 @@ impl DataActor for EmaRiskStrategy {
     }
 
     fn on_reset(&mut self) -> anyhow::Result<()> {
-        self.logic = EmaRiskLogic::new(self.logic.risk, self.logic.cfg.clone());
+        let mut logic = EmaRiskLogic::new(self.logic.risk, self.logic.cfg.clone());
+        if let Some(p) = self.logic.state_path.take() {
+            logic = logic.with_state_file(p);
+        }
+        self.logic = logic;
         self.pending_stop = None;
         Ok(())
     }
@@ -608,6 +706,93 @@ mod tests {
         assert_eq!(round_qty_down(0.123_456_9, 6, 0.000_001), Some(0.123_456));
         assert_eq!(round_qty_down(0.000_000_9, 6, 0.000_001), None);
         assert_eq!(round_qty_down(f64::NAN, 6, 0.000_001), None);
+    }
+
+    #[test]
+    fn failed_sell_or_unknown_flattens_with_retry_limit() {
+        use FailResponse::*;
+        assert_eq!(
+            failed_order_response(Some(OrderSide::Buy), 0),
+            DropPendingStop
+        );
+        assert_eq!(failed_order_response(Some(OrderSide::Sell), 0), Flatten);
+        assert_eq!(failed_order_response(None, 0), Flatten);
+        assert_eq!(
+            failed_order_response(Some(OrderSide::Sell), MAX_CLOSE_RETRIES - 1),
+            Flatten
+        );
+        assert_eq!(
+            failed_order_response(Some(OrderSide::Sell), MAX_CLOSE_RETRIES),
+            GiveUp
+        );
+    }
+
+    fn state_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("bot-engine-{name}-{}", std::process::id()));
+        std::fs::remove_dir_all(&d).ok();
+        d
+    }
+
+    #[test]
+    fn kill_survives_restart() {
+        let dir = state_dir("kill");
+        let path = dir.join("risk.toml");
+        let mut l = EmaRiskLogic::new(risk(), cfg()).with_state_file(&path);
+        feed(&mut l, &DOWN_THEN_UP[..6], 1000.0, false);
+        let ts = T0 + 6 * H;
+        assert_eq!(l.on_bar(110.0, ts, ts, 890.0, true), Action::Flatten);
+        // restart dengan ekuitas pulih: tetap mati, tanpa entry
+        let mut l = EmaRiskLogic::new(risk(), cfg()).with_state_file(&path);
+        let acts = feed(&mut l, &DOWN_THEN_UP, 1000.0, false);
+        assert!(acts.iter().all(|a| *a == Action::Hold), "{acts:?}");
+        assert!(l.is_killed());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn drawdown_baseline_survives_restart() {
+        let dir = state_dir("baseline");
+        let path = dir.join("risk.toml");
+        let mut l = EmaRiskLogic::new(risk(), cfg()).with_state_file(&path);
+        feed(&mut l, &[100.0], 1000.0, false);
+        // restart di 950, lalu turun ke 899: rugi 10,1% dari 1000 -> kill
+        // (tanpa state, baseline 950 dan 899 baru rugi 5,4%)
+        let mut l = EmaRiskLogic::new(risk(), cfg()).with_state_file(&path);
+        feed(&mut l, &[100.0], 950.0, false);
+        assert!(!l.is_killed());
+        feed(&mut l, &[100.0], 899.0, false);
+        assert!(l.is_killed());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn corrupt_state_blocks_trading() {
+        let dir = state_dir("corrupt");
+        let path = dir.join("risk.toml");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, "bukan toml {").unwrap();
+        let mut l = EmaRiskLogic::new(risk(), cfg()).with_state_file(&path);
+        let acts = feed(&mut l, &DOWN_THEN_UP, 1000.0, false);
+        assert!(acts.iter().all(|a| *a == Action::Hold));
+        assert!(l.is_killed());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn unwritable_state_blocks_trading() {
+        let dir = state_dir("unwritable");
+        std::fs::create_dir_all(&dir).unwrap();
+        // direktori di posisi file: simpan pasti gagal
+        let path = dir.join("risk.toml");
+        std::fs::create_dir_all(&path).unwrap();
+        let mut l = EmaRiskLogic::new(risk(), cfg()).with_state_file(&path);
+        let acts = feed(&mut l, &DOWN_THEN_UP, 1000.0, false);
+        assert!(
+            !acts.iter().any(|a| matches!(a, Action::Enter { .. })),
+            "{acts:?}"
+        );
+        assert!(l.is_killed());
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

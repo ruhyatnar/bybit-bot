@@ -37,6 +37,8 @@ pub struct StrategyConfig {
     pub initial_balance: f64,
     /// CSV hasil `research/fetch_klines.py`.
     pub data_path: String,
+    /// File state RiskGuard (modal awal, kill switch) untuk demo/testnet/live. Tidak dipakai backtest.
+    pub state_path: String,
 }
 
 impl Default for StrategyConfig {
@@ -48,6 +50,7 @@ impl Default for StrategyConfig {
             max_data_age_intervals: 2,
             initial_balance: 10_000.0,
             data_path: "data/BTCUSDT_1h.csv".into(),
+            state_path: "state/risk_state.toml".into(),
         }
     }
 }
