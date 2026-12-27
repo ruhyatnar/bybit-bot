@@ -5,26 +5,34 @@ Prompt untuk memulai tiap fase di Claude Code ada di `docs/PROMPTS.md`.
 
 ## Status saat ini (27 Des 2026)
 
-- **Fase 1:** kode selesai dan semua tes hijau (bot-core 27, bot-web 2, bot-engine 42 termasuk 3 tes E2E
-  penolakan order, research 4). **Belum lulus** karena backtest 2 tahun pada data nyata belum jalan:
-  `api.bybit.com` tidak bisa diakses dari mesin pengembang (error SSL), jadi `data/BTCUSDT_1h.csv`
-  harus diunduh pemilik dari jaringan lain.
+- **Fase 1:** kode selesai, semua tes hijau (bot-core 27, bot-web 2, bot-engine 42 termasuk 3 tes E2E
+  penolakan order, research 4), dan backtest 2 tahun pada data nyata sudah selesai (17.519 bar BTCUSDT 1h,
+  `2024-12-27` s.d. `2026-12-27`: Net PnL `-1002.60 USDT` / `-10.03%`, biaya `447.65 USDT`, 104 trade,
+  win rate `19.2%`, 21 stop, max drawdown `11.89%`, kill switch aktif `2026-02-13T20:00Z`).
+  `api.bybit.com` sudah bisa diakses langsung (HTTP 200, SSL valid); pada jaringan ini DNS mengembalikan
+  IPv6 NAT64 (`64:ff9b::...`) yang timeout di `urllib` Python, sementara IPv4 / `curl` lancar (<1 dtk).
 - **Tinjauan:** security-review AMAN. Temuan risk-judge putaran pertama sudah diperbaiki; perubahan sesudahnya
   (state restart, `bot_capital`, tes E2E) belum ditinjau ulang. Jalankan risk-judge lagi sebelum demo.
 - **Fase 2:** baru persistensi state risiko ke file. DB, dashboard, Telegram, dan metrik belum dimulai;
   migrasi dan Docker menunggu persetujuan pemilik.
-- **Fase 0:** dependensi, tes kerangka, `config/bot.toml` (`mode = "demo"`), kerangka `.env` (`chmod 600`),
-  dan KYC Bybit global sudah selesai (27 Des 2026). Tinggal membuat dan mengisi kunci API **demo** HMAC
-  (`BYBIT_DEMO_API_KEY` dan `BYBIT_DEMO_API_SECRET`) di `.env` (`nautilus-bybit` 0.71.0 hanya mendukung HMAC, bukan RSA).
+- **Fase 0:** **selesai** (27 Des 2026) — dependensi, tes kerangka, `config/bot.toml` (`mode = "demo"`),
+  `.env` (`chmod 600`), `chrony` sinkron (`~5 ms` dari NTP; selisih aktual ke Bybit `-191 ms`), KYC Bybit
+  global, serta kunci API **demo** HMAC terverifikasi REST (`query-api`, `wallet-balance`, `order/realtime`)
+  & WebSocket (private auth + public spot ping). Pengecualian Demo disetujui pemilik: IP masih wildcard
+  (`*`, kedaluwarsa `2027-03-28T03:53:13Z`) dan izin `ContractTrade`/`Options`/`Derivatives` masih aktif
+  (tanpa `Withdraw`/`Transfer`/`Wallet`).
 
 ## Fase 0 — Persiapan (dikerjakan pemilik)
 
 - [x] Semua dependensi wajib di `docs/DEPENDENCIES.md` terpasang; `scripts/check-deps` lolos.
 - [x] Kerangka ini lolos: `cargo test` dan `cargo test -p bot-engine`.
 - [x] Akun Bybit global lolos KYC dari Indonesia (dikonfirmasi pemilik, 27 Des 2026).
-- [ ] Kunci API **demo** dibuat sendiri (System-generated / HMAC — `nautilus-bybit` 0.71.0 hanya mendukung HMAC, bukan RSA;
-      Read-Write, hanya Spot Trade, tanpa Withdraw/Transfer, diikat IP),
-      lalu diisi ke `.env` sebagai `BYBIT_DEMO_API_KEY` dan `BYBIT_DEMO_API_SECRET`.
+- [x] Kunci API **demo** dibuat sendiri (System-generated / HMAC — `nautilus-bybit` 0.71.0 hanya mendukung HMAC, bukan RSA;
+      Read-Write, `SpotTrade` aktif, tanpa `Wallet`/`Withdraw`/`Transfer`), diisi ke `.env` sebagai
+      `BYBIT_DEMO_API_KEY` dan `BYBIT_DEMO_API_SECRET`, dan lolos uji REST + WS auth (27 Des 2026).
+      *Catatan pengecualian Demo (dikonfirmasi pemilik):* IP belum diikat (wildcard `*`, kedaluwarsa
+      90 hari pada `2027-03-28T03:53:13Z`) dan izin `ContractTrade`/`Options`/`Derivatives` ikut aktif;
+      untuk kunci live nanti wajib hanya `SpotTrade` dan diikat IP.
 - [x] `cp config/bot.example.toml config/bot.toml` (mode tetap `"demo"`).
 
 ## Fase 1 — Fondasi engine dan strategi sendiri
@@ -43,7 +51,11 @@ Tujuan: strategi EMA cross milik sendiri di NautilusTrader yang memanggil `RiskG
 - [x] Tes E2E penolakan order di `BacktestEngine` (`crates/bot-engine/tests/rejection.rs`).
 - [x] `bot_capital` opsional untuk akun bersama; baseline akun ikut disimpan agar restart tidak mereset drawdown.
 - [ ] Tinjau ulang risk-judge atas perubahan setelah `c1716ec`.
-- [ ] Backtest 2 tahun pada data nyata (menunggu `data/BTCUSDT_1h.csv` diunduh pemilik).
+- [x] Backtest 2 tahun pada data nyata (`data/BTCUSDT_1h.csv`, 17.519 bar, `2024-12-27` s.d. `2026-12-27`):
+      selesai 27 Des 2026 — Net PnL `-1002.60 USDT` (`-10.03%`), biaya `447.65 USDT`, volume `447649.84 USDT`,
+      104 trade (menang 20, win rate `19.2%`), 21 stop, max drawdown `11.89%`, Sharpe tahunan `-1.09`
+      (Nautilus 252d `-1.80`, Profit Factor `0.74`), kill switch aktif `2026-02-13T20:00Z`.
+      Strategi baseline EMA 20/50 belum profitabel pada periode ini — perlu evaluasi sebelum dipakai lama.
 - Syarat lulus: semua tes hijau; backtest 2 tahun selesai dan menghasilkan laporan (return, drawdown,
   jumlah trade, win rate) setelah biaya.
 

@@ -33,4 +33,5 @@ Ini bukan nasihat keuangan, dan tidak ada strategi yang dijamin untung.
 ## Status hukum
 
 Bybit global tidak diawasi OJK, dan Infobank (23 Jun 2026) melaporkan Bybit Fintech Limited masuk
-daftar Satgas PASTI. Apakah akun dari Indonesia lolos KYC di Bybit global belum terverifikasi.
+daftar Satgas PASTI. Per 27 Des 2026, pemilik mengonfirmasi akun Bybit global miliknya sudah lolos
+KYC; ketersediaan umum tetap bergantung kebijakan Bybit.

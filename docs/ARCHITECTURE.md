@@ -69,5 +69,5 @@ bawaan, dan nilai tak masuk akal ditolak saat konfigurasi dimuat.
 ## Status hukum (dicatat 26 Des 2026)
 
 Bybit global tidak diawasi OJK. Infobank (23 Jun 2026) melaporkan Bybit Fintech Limited ada di daftar
-pedagang aset kripto yang kegiatannya dihentikan Satgas PASTI. Apakah akun dari Indonesia lolos KYC
-di Bybit global belum terverifikasi; ini dicek pemilik di Fase 0.
+pedagang aset kripto yang kegiatannya dihentikan Satgas PASTI. Per 27 Des 2026, pemilik mengonfirmasi
+akun Bybit global miliknya sudah lolos KYC; ketersediaan umum tetap bergantung kebijakan Bybit.
