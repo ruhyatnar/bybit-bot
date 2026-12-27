@@ -3,6 +3,18 @@
 Setiap fase punya syarat lulus. Jika belum lulus, jangan lanjut; perbaiki dulu.
 Prompt untuk memulai tiap fase di Claude Code ada di `docs/PROMPTS.md`.
 
+## Status saat ini (27 Des 2026)
+
+- **Fase 1:** kode selesai dan semua tes hijau (bot-core 27, bot-web 2, bot-engine 42 termasuk 3 tes E2E
+  penolakan order, research 4). **Belum lulus** karena backtest 2 tahun pada data nyata belum jalan:
+  `api.bybit.com` tidak bisa diakses dari mesin pengembang (error SSL), jadi `data/BTCUSDT_1h.csv`
+  harus diunduh pemilik dari jaringan lain.
+- **Tinjauan:** security-review AMAN. Temuan risk-judge putaran pertama sudah diperbaiki; perubahan sesudahnya
+  (state restart, `bot_capital`, tes E2E) belum ditinjau ulang. Jalankan risk-judge lagi sebelum demo.
+- **Fase 2:** baru persistensi state risiko ke file. DB, dashboard, Telegram, dan metrik belum dimulai;
+  migrasi dan Docker menunggu persetujuan pemilik.
+- **Fase 0:** item milik pemilik (KYC, kunci API demo, `config/bot.toml`) belum dikonfirmasi.
+
 ## Fase 0 — Persiapan (dikerjakan pemilik)
 
 - [ ] Semua dependensi wajib di `docs/DEPENDENCIES.md` terpasang; `scripts/check-deps` lolos.
@@ -23,6 +35,11 @@ Tujuan: strategi EMA cross milik sendiri di NautilusTrader yang memanggil `RiskG
 - [x] Backtest NautilusTrader dengan data CSV dari `research/fetch_klines.py`, termasuk biaya 0,1%.
       Jalankan: set `mode = "backtest"` di `config/bot.toml`, lalu `cargo run -p bot-engine -- config/bot.toml`.
 - [x] Tes unit untuk strategi (sinyal, ukuran, stop) dan tes yang membuktikan mode live ditolak tanpa izin.
+- [x] Perbaikan risk-judge: qty stop dari fill bersih (fee BTC), penanganan `OrderRejected`/`OrderDenied`
+      (tutup posisi, maks 3x per bar), ekuitas dari saldo akun, cegah entry ganda, loader CSV hanya 1 jam.
+- [x] Tes E2E penolakan order di `BacktestEngine` (`crates/bot-engine/tests/rejection.rs`).
+- [x] `bot_capital` opsional untuk akun bersama; baseline akun ikut disimpan agar restart tidak mereset drawdown.
+- [ ] Tinjau ulang risk-judge atas perubahan setelah `c1716ec`.
 - [ ] Backtest 2 tahun pada data nyata (menunggu `data/BTCUSDT_1h.csv` diunduh pemilik).
 - Syarat lulus: semua tes hijau; backtest 2 tahun selesai dan menghasilkan laporan (return, drawdown,
   jumlah trade, win rate) setelah biaya.
