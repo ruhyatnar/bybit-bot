@@ -1,6 +1,9 @@
-use bot_core::config::BotConfig;
-use bot_web::{AppState, app};
+use std::net::SocketAddr;
 use std::sync::Arc;
+
+use bot_core::config::BotConfig;
+use bot_web::auth::AuthConfig;
+use bot_web::{AppState, app, ensure_secure_cookie_for_bind, resolve_bind_addr_from_env};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -10,17 +13,25 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|| "config/bot.toml".into());
     let cfg = BotConfig::from_file(&path)?;
     let mode = cfg.effective_mode(std::env::var("LIVE_TRADING_ENABLED").ok().as_deref())?;
-    // Hanya mendengar di localhost. Untuk akses dari luar, pakai VPN seperti Tailscale; jangan buka ke internet.
-    let addr = std::env::var("WEB_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".into());
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
-    tracing::info!("dashboard di http://{addr}");
+    let auth = AuthConfig::from_env()?;
+    let addr = resolve_bind_addr_from_env()?;
+    let cookie_secure = auth.cookie_secure();
+    ensure_secure_cookie_for_bind(addr, cookie_secure).map_err(anyhow::Error::msg)?;
+
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    tracing::info!("dashboard mendengarkan di http://{addr}");
+    let state = AppState::new(Arc::new(cfg), mode, auth)
+        .with_loopback_host_check(addr.ip().is_loopback() && !cookie_secure);
     axum::serve(
         listener,
-        app(AppState {
-            config: Arc::new(cfg),
-            mode,
-        }),
+        app(state).into_make_service_with_connect_info::<SocketAddr>(),
     )
+    .with_graceful_shutdown(shutdown_signal())
     .await?;
     Ok(())
+}
+
+async fn shutdown_signal() {
+    let _ = tokio::signal::ctrl_c().await;
+    tracing::info!("menerima sinyal berhenti, menutup dashboard");
 }

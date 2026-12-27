@@ -988,6 +988,7 @@ dependencies = [
 name = "bot-core"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "serde",
  "thiserror",
  "toml 0.9.12+spec-1.1.0",
@@ -1020,10 +1021,18 @@ dependencies = [
  "anyhow",
  "axum",
  "bot-core",
+ "getrandom 0.2.17",
+ "hex",
  "http-body-util",
+ "libc",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "thiserror",
+ "time",
  "tokio",
+ "toml 0.9.12+spec-1.1.0",
  "tower",
  "tracing",
  "tracing-subscriber",

@@ -1,9 +1,40 @@
 //! Pengaman risiko. Semua order harus lewat sini sebelum dikirim ke bursa.
-use std::path::Path;
+use std::{
+    fmt,
+    fs::{File, OpenOptions, TryLockError},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+const MAX_STATE_FILE_BYTES: u64 = 1024 * 1024;
+const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LockError {
+    Busy(PathBuf),
+    Io(String),
+}
+
+impl fmt::Display for LockError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Busy(p) => write!(f, "file kunci {} sedang dipakai proses lain", p.display()),
+            Self::Io(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for LockError {}
 
 use serde::{Deserialize, Serialize};
 
 use crate::config::RiskConfig;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Bagian `RiskGuard` yang harus bertahan saat restart, supaya batas drawdown total dan
 /// kill switch tidak bisa direset dengan me-restart bot.
@@ -15,32 +46,220 @@ pub struct RiskState {
     /// restart membuat ekuitas bot kembali ke `bot_capital` penuh dan drawdown ter-reset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_baseline: Option<f64>,
+    /// Batas modal bot (USDT) saat state dibuat, supaya perubahan atau penghapusan
+    /// `bot_capital` tidak diam-diam mereset batas risiko.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_capital: Option<f64>,
+}
+
+fn ensure_regular_or_missing(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(format!(
+                    "gagal menyimpan {}: target bukan file reguler yang aman",
+                    path.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("gagal menyimpan {}: {e}", path.display())),
+    }
+}
+
+fn create_unique_temp(parent: &Path, path: &Path) -> Result<(PathBuf, File), String> {
+    let err = |e: &dyn std::fmt::Display| format!("gagal menyimpan {}: {e}", path.display());
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("risk_state");
+    for _ in 0..32 {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp_path = parent.join(format!(
+            ".{file_name}.{}.{nanos}.{seq}.tmp",
+            std::process::id()
+        ));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp_path) {
+            Ok(file) => return Ok((tmp_path, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(err(&e)),
+        }
+    }
+    Err(err(&"gagal membuat file sementara unik"))
+}
+
+#[cfg(unix)]
+fn sync_parent_dir(parent: &Path) -> std::io::Result<()> {
+    let dir = File::open(parent)?;
+    match dir.sync_all() {
+        Ok(()) => Ok(()),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
+            ) =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_parent_dir(_parent: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Kunci lintas proses (`flock`) memakai file pendamping `.{nama}.lock` di direktori yang sama.
+/// Pemanggil wajib menjaga `File` tetap hidup selama siklus baca-ubah-simpan.
+pub fn lock_state_file(path: impl AsRef<Path>) -> Result<File, String> {
+    lock_state_file_with_timeout(path, DEFAULT_LOCK_TIMEOUT).map_err(|e| e.to_string())
+}
+
+/// Varian `lock_state_file` dengan batas waktu agar pemanggil tidak menggantung tanpa batas.
+pub fn lock_state_file_with_timeout(
+    path: impl AsRef<Path>,
+    timeout: Duration,
+) -> Result<File, LockError> {
+    let path = path.as_ref();
+    let parent = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("risk_state");
+    let lock_path = parent.join(format!(".{file_name}.lock"));
+
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts
+        .open(&lock_path)
+        .map_err(|e| LockError::Io(format!("gagal membuka kunci {}: {e}", lock_path.display())))?;
+    let meta = file.metadata().map_err(|e| {
+        LockError::Io(format!(
+            "gagal memeriksa kunci {}: {e}",
+            lock_path.display()
+        ))
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(LockError::Io(format!(
+            "file kunci {} bukan file reguler",
+            lock_path.display()
+        )));
+    }
+    let deadline = Instant::now() + timeout;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(LockError::Busy(lock_path));
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                thread::sleep(remaining.min(LOCK_POLL_INTERVAL));
+            }
+            Err(TryLockError::Error(e)) => {
+                return Err(LockError::Io(format!(
+                    "gagal mengunci {}: {e}",
+                    lock_path.display()
+                )));
+            }
+        }
+    }
 }
 
 impl RiskState {
-    /// `Ok(None)` bila file belum ada. File rusak adalah error, bukan state kosong.
+    /// `Ok(None)` bila file belum ada. File rusak, symlink, non-file, atau terlalu besar = error.
     pub fn load(path: impl AsRef<Path>) -> Result<Option<Self>, String> {
         let path = path.as_ref();
-        match std::fs::read_to_string(path) {
-            Ok(s) => toml::from_str(&s)
-                .map(Some)
-                .map_err(|e| format!("state risiko rusak di {}: {e}", path.display())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(format!("gagal membaca {}: {e}", path.display())),
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
+        let file = match opts.open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("gagal membaca {}: {e}", path.display())),
+        };
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("gagal memeriksa {}: {e}", path.display()))?;
+        if !meta.file_type().is_file() {
+            return Err(format!("{} bukan file reguler yang aman", path.display()));
+        }
+        if meta.len() > MAX_STATE_FILE_BYTES {
+            return Err(format!(
+                "state risiko {} melebihi batas ukuran",
+                path.display()
+            ));
+        }
+        let mut s = String::new();
+        file.take(MAX_STATE_FILE_BYTES + 1)
+            .read_to_string(&mut s)
+            .map_err(|e| format!("gagal membaca {}: {e}", path.display()))?;
+        if s.len() as u64 > MAX_STATE_FILE_BYTES {
+            return Err(format!(
+                "state risiko {} melebihi batas ukuran",
+                path.display()
+            ));
+        }
+        toml::from_str(&s)
+            .map(Some)
+            .map_err(|e| format!("state risiko rusak di {}: {e}", path.display()))
     }
 
-    /// Tulis ke file sementara lalu rename, supaya crash di tengah tidak meninggalkan file setengah.
+    /// Tulis ke file sementara unik bermode 0600, sync, cek ulang target, rename, lalu fsync
+    /// direktori induk agar crash di tengah tidak meninggalkan file setengah.
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), String> {
         let path = path.as_ref();
         let err = |e: &dyn std::fmt::Display| format!("gagal menyimpan {}: {e}", path.display());
-        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir).map_err(|e| err(&e))?;
-        }
+        ensure_regular_or_missing(path)?;
+        let parent = match path.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => {
+                std::fs::create_dir_all(dir).map_err(|e| err(&e))?;
+                dir
+            }
+            _ => Path::new("."),
+        };
         let text = toml::to_string(self).map_err(|e| err(&e))?;
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, text).map_err(|e| err(&e))?;
-        std::fs::rename(&tmp, path).map_err(|e| err(&e))
+        let (tmp_path, mut file) = create_unique_temp(parent, path)?;
+        let write_res = (|| -> Result<(), String> {
+            file.write_all(text.as_bytes()).map_err(|e| err(&e))?;
+            file.sync_all().map_err(|e| err(&e))?;
+            drop(file);
+            // Periksa ulang tepat sebelum rename agar symlink/non-file yang baru dipasang ditolak.
+            ensure_regular_or_missing(path)?;
+            std::fs::rename(&tmp_path, path).map_err(|e| err(&e))
+        })();
+        if write_res.is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+        write_res?;
+        sync_parent_dir(parent).map_err(|e| err(&e))
     }
 }
 
@@ -83,6 +302,7 @@ impl RiskGuard {
             start_equity: self.start_equity,
             killed: self.killed,
             account_baseline: None,
+            bot_capital: None,
         }
     }
 
@@ -294,6 +514,7 @@ mod tests {
                 start_equity: 1000.0,
                 killed: false,
                 account_baseline: None,
+                bot_capital: None,
             }
         );
         // restart di 950: rugi 10% tetap dihitung dari 1000, bukan dari 950
@@ -313,9 +534,21 @@ mod tests {
             start_equity: 1234.5,
             killed: true,
             account_baseline: Some(50_000.0),
+            bot_capital: Some(1_000.0),
         };
         s.save(&path).unwrap();
         assert_eq!(RiskState::load(&path).unwrap(), Some(s));
+        // Format TOML lama tanpa account_baseline/bot_capital tetap terbaca sebagai None.
+        std::fs::write(&path, "start_equity = 1000.0\nkilled = false\n").unwrap();
+        assert_eq!(
+            RiskState::load(&path).unwrap(),
+            Some(RiskState {
+                start_equity: 1000.0,
+                killed: false,
+                account_baseline: None,
+                bot_capital: None,
+            })
+        );
         std::fs::write(&path, "start_equity = \"rusak\"").unwrap();
         assert!(RiskState::load(&path).is_err());
         std::fs::remove_dir_all(dir).ok();
@@ -333,5 +566,136 @@ mod tests {
             g.check_entry(1000.0, 100.0, 95.0, 0, 60),
             Decision::Reject("jumlah posisi maksimum")
         );
+    }
+
+    #[test]
+    fn state_save_rejects_symlink_non_file_and_avoids_fixed_tmp() {
+        let dir = std::env::temp_dir().join(format!("bot-core-save-safe-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let state = RiskState {
+            start_equity: 1234.5,
+            killed: false,
+            account_baseline: None,
+            bot_capital: None,
+        };
+
+        // Sentinel di path.with_extension("tmp") tidak boleh disentuh atau diikuti.
+        let path = dir.join("risk_state.toml");
+        let fixed_tmp = path.with_extension("tmp");
+        std::fs::write(&fixed_tmp, "sentinel").unwrap();
+        state.save(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&fixed_tmp).unwrap(), "sentinel");
+
+        // Tidak boleh ada file .tmp baru tersisa selain sentinel lama.
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries.len(), 2, "temp unik harus dibersihkan: {entries:?}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::symlink_metadata(&path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "file state harus mode 0600, dapat {mode:o}");
+
+            // Tolak symlink ke file yang sudah ada tanpa mengubah target.
+            let target = dir.join("victim.toml");
+            std::fs::write(&target, "jangan-diubah").unwrap();
+            let link = dir.join("link_existing.toml");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(state.save(&link).is_err(), "symlink target harus ditolak");
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "jangan-diubah");
+
+            // Tolak dangling symlink.
+            let dangling = dir.join("link_dangling.toml");
+            std::os::unix::fs::symlink(dir.join("missing.toml"), &dangling).unwrap();
+            assert!(
+                state.save(&dangling).is_err(),
+                "dangling symlink harus ditolak"
+            );
+            assert!(!dir.join("missing.toml").exists());
+        }
+
+        // Tolak direktori di target.
+        let dir_target = dir.join("dir_target.toml");
+        std::fs::create_dir_all(&dir_target).unwrap();
+        assert!(state.save(&dir_target).is_err());
+
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn state_load_and_lock_reject_unsafe_or_oversized_and_timeout_when_busy() {
+        let dir = std::env::temp_dir().join(format!("bot-core-load-lock-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let big = dir.join("big.toml");
+        std::fs::write(&big, vec![b'a'; (MAX_STATE_FILE_BYTES + 1) as usize]).unwrap();
+        assert!(RiskState::load(&big).is_err(), "file > 1 MiB harus ditolak");
+
+        let state_path = dir.join("risk_state.toml");
+        let guard = lock_state_file_with_timeout(&state_path, Duration::from_millis(200)).unwrap();
+        let err = lock_state_file_with_timeout(&state_path, Duration::from_millis(80)).unwrap_err();
+        assert!(
+            matches!(err, LockError::Busy(_)),
+            "kunci yang sedang dipegang harus Busy, dapat {err:?}"
+        );
+        drop(guard);
+        assert!(lock_state_file_with_timeout(&state_path, Duration::from_millis(200)).is_ok());
+
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+
+            let target = dir.join("real.toml");
+            RiskState {
+                start_equity: 1000.0,
+                killed: false,
+                account_baseline: None,
+                bot_capital: None,
+            }
+            .save(&target)
+            .unwrap();
+
+            let link = dir.join("link.toml");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(
+                RiskState::load(&link).is_err(),
+                "load symlink harus ditolak"
+            );
+
+            let lock_link = dir.join(".sym_lock.toml.lock");
+            std::os::unix::fs::symlink(&target, &lock_link).unwrap();
+            assert!(
+                lock_state_file_with_timeout(dir.join("sym_lock.toml"), Duration::from_millis(50))
+                    .is_err(),
+                "lock file symlink harus ditolak"
+            );
+
+            let fifo = dir.join("state.fifo");
+            let c_fifo = CString::new(fifo.to_str().unwrap()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+            assert!(RiskState::load(&fifo).is_err(), "load FIFO harus ditolak");
+
+            let fifo_lock = dir.join(".fifo_lock.toml.lock");
+            let c_fifo_lock = CString::new(fifo_lock.to_str().unwrap()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_fifo_lock.as_ptr(), 0o600) }, 0);
+            assert!(
+                lock_state_file_with_timeout(dir.join("fifo_lock.toml"), Duration::from_millis(50))
+                    .is_err(),
+                "lock FIFO harus ditolak"
+            );
+        }
+
+        std::fs::remove_dir_all(dir).ok();
     }
 }

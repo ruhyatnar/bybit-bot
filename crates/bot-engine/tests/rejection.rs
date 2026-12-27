@@ -26,7 +26,7 @@ use nautilus_execution::models::{
 use nautilus_model::{
     accounts::Account,
     data::{Bar, Data},
-    enums::{AccountType, BookType, OmsType, OrderSide, OrderStatus, OrderType},
+    enums::{AccountType, BookType, OmsType, OrderSide, OrderStatus, OrderType, TradingState},
     events::OrderEventAny,
     instruments::{Instrument, InstrumentAny},
     orders::Order,
@@ -528,6 +528,99 @@ fn repeated_sell_rejections_hit_retry_cap_without_panic() {
                 .orders_open(None, Some(&h.instrument_id), None, None, None)
                 .is_empty(),
             "tidak boleh ada stop tersisa"
+        );
+    }
+
+    let j = h.journal.borrow();
+    assert!(!j.killed);
+    assert_eq!(j.stop_fills, 0);
+    assert!(state_file.exists());
+    drop(j);
+    h.engine.dispose();
+}
+
+/// Skenario 4: setelah posisi terbuka, `RiskEngine` beralih ke `TradingState::Halted` sehingga
+/// order jual (`Exit` dan retry `flatten()`) ditolak dengan `OrderDenied`. Strategi harus
+/// menangani `on_order_denied` pada sisi jual dan berhenti pada batas `MAX_CLOSE_RETRIES` (3)
+/// tanpa loop tak berhingga atau panic.
+#[test]
+fn sell_order_denied_hits_retry_cap_without_panic() {
+    let tmp = TempStateDir::new("sell-denied-retry-cap");
+    let state_file = tmp.state_file();
+    let mut closes: Vec<f64> = (0..10).map(|i| 40_000.0 - i as f64 * 10.0).collect();
+    closes.push(42_000.0); // bar ke-11: cross up, buy fill & pasang StopMarket (41.160)
+    // Tahan di 42.000 agar EMA(8) mengejar, lalu turun ke 41.350 (low 41.267 > stop 41.160).
+    closes.extend([42_000.0; 10]);
+    closes.extend([41_350.0; 4]);
+    let after_buy_ts = UnixNanos::from(T0 + 11 * data::HOUR_NS);
+
+    let mut h = build_harness(
+        VenueOptions {
+            reject_stop_orders: false,
+            use_reduce_only: true,
+            latency_model: None,
+        },
+        &state_file,
+        synth_bars(&closes),
+    );
+
+    h.engine
+        .run(None, Some(after_buy_ts), None, true)
+        .expect("fase 1 backtest (entry) harus berhasil");
+    h.engine
+        .kernel_mut()
+        .risk_engine
+        .borrow_mut()
+        .set_trading_state(TradingState::Halted);
+    h.engine
+        .run(None, None, None, false)
+        .expect("fase 2 backtest (sell denied) harus selesai tanpa panic");
+
+    {
+        let cache = h.engine.kernel_mut().cache();
+        let cache = cache.borrow();
+        let orders = cache.orders(None, Some(&h.instrument_id), None, None, None);
+
+        let buys: Vec<_> = orders
+            .iter()
+            .filter(|o| o.order_side() == OrderSide::Buy)
+            .collect();
+        let stops: Vec<_> = orders
+            .iter()
+            .filter(|o| o.order_type() == OrderType::StopMarket)
+            .collect();
+        let denied_sells: Vec<_> = orders
+            .iter()
+            .filter(|o| o.order_side() == OrderSide::Sell && o.order_type() == OrderType::Market)
+            .collect();
+
+        assert_eq!(buys.len(), 1);
+        assert_eq!(buys[0].status(), OrderStatus::Filled);
+        assert_eq!(stops.len(), 1);
+
+        // 1 Exit ditolak (retries 0->1) + 3 flatten retry ditolak (1->2, 2->3, lalu GiveUp).
+        assert_eq!(
+            denied_sells.len(),
+            4,
+            "harus berhenti tepat setelah 1 Exit + 3 retry flatten (MAX_CLOSE_RETRIES = 3)"
+        );
+        for sell in &denied_sells {
+            assert_eq!(sell.status(), OrderStatus::Denied);
+            let denied_reason = sell.events().into_iter().find_map(|ev| match ev {
+                OrderEventAny::Denied(d) => Some(d.reason.as_str().to_owned()),
+                _ => None,
+            });
+            assert!(
+                denied_reason
+                    .as_deref()
+                    .is_some_and(|r| r.to_ascii_uppercase().contains("HALT")),
+                "event OrderDenied (TradingHalted) tidak ditemukan: {denied_reason:?}"
+            );
+        }
+        let exit_ts = denied_sells[0].ts_init();
+        assert!(
+            denied_sells.iter().all(|o| o.ts_init() == exit_ts),
+            "semua retry flatten harus terjadi pada bar OrderDenied yang sama"
         );
     }
 

@@ -140,6 +140,11 @@ impl BotConfig {
         if s.max_data_age_intervals == 0 {
             return Err(ConfigError::Strategy("max_data_age_intervals minimal 1"));
         }
+        if s.state_path.trim().is_empty() {
+            return Err(ConfigError::Strategy(
+                "state_path tidak boleh kosong atau hanya spasi",
+            ));
+        }
         if let Some(cap) = s.bot_capital
             && !(cap.is_finite() && cap > 0.0)
         {
@@ -257,6 +262,20 @@ mod tests {
             assert!(
                 matches!(cfg.validate(), Err(ConfigError::Strategy(_))),
                 "validate bot_capital = {val}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_empty_or_whitespace_state_path() {
+        for raw in ["", "   ", "\t\n"] {
+            let s = EXAMPLE.replace(
+                "state_path = \"state/risk_state.toml\"",
+                &format!("state_path = {raw:?}"),
+            );
+            assert!(
+                matches!(BotConfig::from_toml_str(&s), Err(ConfigError::Strategy(_))),
+                "state_path = {raw:?} seharusnya ditolak"
             );
         }
     }

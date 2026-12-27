@@ -138,6 +138,16 @@ pub enum Action {
     Rejected(&'static str),
 }
 
+fn bot_capital_matches(saved: Option<f64>, configured: Option<f64>) -> bool {
+    match (saved, configured) {
+        (None, None) => true,
+        (Some(s), Some(c)) => s.is_finite() && c.is_finite() && s == c,
+        // State lama tanpa bot_capital maupun perubahan/penghapusan bot_capital ditolak fail-closed
+        // karena account_baseline awal tidak diketahui sehingga drawdown historis bisa ter-reset.
+        (None, Some(_)) | (Some(_), None) => false,
+    }
+}
+
 /// Keputusan strategi per bar tutup. Posisi dibaca dari portfolio tiap bar, bukan ditebak.
 #[derive(Debug)]
 pub struct EmaRiskLogic {
@@ -145,6 +155,7 @@ pub struct EmaRiskLogic {
     cfg: StrategyConfig,
     guard: Option<RiskGuard>,
     manual_kill: bool,
+    state_write_blocked: bool,
     state_path: Option<PathBuf>,
     saved: Option<RiskState>,
     bot_capital: Option<f64>,
@@ -165,6 +176,7 @@ impl EmaRiskLogic {
             cfg,
             guard: None,
             manual_kill: false,
+            state_write_blocked: false,
             state_path: None,
             saved: None,
             bot_capital: None,
@@ -188,19 +200,63 @@ impl EmaRiskLogic {
         self
     }
 
-    fn init_guard(&self, equity: f64) -> RiskGuard {
-        let mut g = match &self.state_path {
-            None => RiskGuard::new(self.risk, equity),
-            Some(p) => match RiskState::load(p) {
-                Ok(Some(s)) => RiskGuard::restore(self.risk, s, equity),
-                Ok(None) => RiskGuard::new(self.risk, equity),
-                Err(e) => {
-                    log::error!("{e}; trading dihentikan");
-                    let mut g = RiskGuard::new(self.risk, equity);
-                    g.kill();
-                    g
+    fn trip_disk_fail_closed(&mut self) {
+        self.manual_kill = true;
+        self.state_write_blocked = true;
+        if let Some(g) = &mut self.guard {
+            g.kill();
+        }
+    }
+
+    /// Muat dan validasi state risiko di disk sekali. `None` berarti file rusak, tak terbaca,
+    /// atau `bot_capital` tidak cocok sehingga bot berhenti fail-closed tanpa menimpa disk.
+    fn check_saved_state(&mut self) -> Option<Option<RiskState>> {
+        let Some(path) = self.state_path.clone() else {
+            return Some(None);
+        };
+        match RiskState::load(&path) {
+            Ok(Some(state)) => {
+                let valid = state.start_equity.is_finite()
+                    && state
+                        .account_baseline
+                        .is_none_or(|b| b.is_finite() && b > 0.0)
+                    && state.bot_capital.is_none_or(|c| c.is_finite() && c > 0.0)
+                    && (state.bot_capital.is_some() == state.account_baseline.is_some());
+                if !valid {
+                    log::error!(
+                        "state risiko di {} memuat nilai tidak valid; trading dihentikan",
+                        path.display()
+                    );
+                    self.trip_disk_fail_closed();
+                    return None;
                 }
-            },
+                if !bot_capital_matches(state.bot_capital, self.bot_capital) {
+                    log::error!(
+                        "bot_capital konfigurasi ({:?}) berbeda dengan state tersimpan ({:?}); trading dihentikan",
+                        self.bot_capital,
+                        state.bot_capital
+                    );
+                    self.trip_disk_fail_closed();
+                    return None;
+                }
+                if state.killed {
+                    self.trip_disk_fail_closed();
+                }
+                Some(Some(state))
+            }
+            Ok(None) => Some(None),
+            Err(e) => {
+                log::error!("{e}; trading dihentikan");
+                self.trip_disk_fail_closed();
+                None
+            }
+        }
+    }
+
+    fn init_guard(&self, equity: f64, saved_state: Option<RiskState>) -> RiskGuard {
+        let mut g = match saved_state {
+            Some(s) => RiskGuard::restore(self.risk, s, equity),
+            None => RiskGuard::new(self.risk, equity),
         };
         if self.manual_kill {
             g.kill();
@@ -208,17 +264,51 @@ impl EmaRiskLogic {
         g
     }
 
-    /// Tulis state bila berubah. Gagal menyimpan = kill, karena batas risiko tidak bisa dijamin.
+    /// Tulis state bila berubah. Cek disk terlebih dahulu agar `killed` selalu monotonik
+    /// dan file rusak / mismatch `bot_capital` tidak pernah tertimpa.
     fn persist(&mut self) {
-        let (Some(path), Some(g)) = (&self.state_path, &mut self.guard) else {
+        if self.state_write_blocked || self.state_path.is_none() || self.guard.is_none() {
             return;
-        };
-        let mut state = g.state();
+        }
+        let mut state = self.guard.as_ref().expect("guard sudah dicek").state();
         state.account_baseline = self.bot_capital.and(self.baseline_account_equity);
+        state.bot_capital = self.bot_capital;
         if self.saved == Some(state) {
             return;
         }
-        match state.save(path) {
+        let path = self.state_path.clone().expect("state_path sudah dicek");
+        if let Some(parent) = path.parent().filter(|d| !d.as_os_str().is_empty())
+            && let Err(e) = std::fs::create_dir_all(parent)
+        {
+            log::error!(
+                "gagal membuat direktori {}: {e}; trading dihentikan",
+                parent.display()
+            );
+            if let Some(g) = &mut self.guard {
+                g.kill();
+            }
+            return;
+        }
+        // Tahan kunci lintas proses selama baca-cek-tulis agar bot-web tidak menyelip di antara
+        // load() dan rename().
+        let _lock = match bot_core::risk::lock_state_file(&path) {
+            Ok(f) => f,
+            Err(e) => {
+                log::error!("{e}; trading dihentikan");
+                if let Some(g) = &mut self.guard {
+                    g.kill();
+                }
+                return;
+            }
+        };
+        let Some(disk) = self.check_saved_state() else {
+            return;
+        };
+        if disk.is_some_and(|s| s.killed) {
+            return;
+        }
+        let g = self.guard.as_mut().expect("guard sudah dicek");
+        match state.save(&path) {
             Ok(()) => self.saved = Some(state),
             Err(e) => {
                 log::error!("{e}; trading dihentikan");
@@ -251,48 +341,29 @@ impl EmaRiskLogic {
     ) -> Action {
         let action = self.decide(close, bar_ts_ns, now_ns, equity, in_position);
         self.persist();
-        match action {
-            Action::Enter { .. } | Action::Exit if self.is_killed() => {
-                if in_position {
-                    Action::Flatten
-                } else {
-                    Action::Hold
+        if self.is_killed() {
+            return if in_position {
+                Action::Flatten
+            } else {
+                match action {
+                    Action::Enter { .. } | Action::Exit => Action::Hold,
+                    other => other,
                 }
-            }
-            a => a,
+            };
         }
+        action
     }
 
-    /// Saat `guard` belum dibuat karena `bot_capital` gagal, tetap hormati status kill
-    /// atau file rusak di `state_path` tanpa menimpa file tersebut.
-    fn check_saved_kill(&mut self) {
-        if self.manual_kill {
-            return;
-        }
-        let Some(p) = &self.state_path else {
-            return;
-        };
-        match RiskState::load(p) {
-            Ok(Some(s)) if s.killed => self.manual_kill = true,
-            Ok(_) => {}
-            Err(e) => {
-                log::error!("{e}; trading dihentikan");
-                self.manual_kill = true;
-            }
-        }
-    }
-
-    fn effective_equity(&mut self, account_equity: f64) -> Option<f64> {
+    fn effective_equity(
+        &mut self,
+        account_equity: f64,
+        saved_state: Option<RiskState>,
+    ) -> Option<f64> {
         let Some(cap) = self.bot_capital else {
             return Some(account_equity);
         };
         if self.baseline_account_equity.is_none() {
-            // Baseline lama dipakai setelah restart; file rusak ditangani `init_guard` (kill).
-            let saved = self
-                .state_path
-                .as_ref()
-                .and_then(|p| RiskState::load(p).ok().flatten())
-                .and_then(|s| s.account_baseline);
+            let saved = saved_state.and_then(|s| s.account_baseline);
             self.baseline_account_equity = Some(saved.unwrap_or(account_equity));
         }
         let baseline = self.baseline_account_equity.unwrap_or(account_equity);
@@ -301,9 +372,6 @@ impl EmaRiskLogic {
             log::error!(
                 "ekuitas akun tidak valid untuk bot_capital={cap} (baseline={baseline}, sekarang={account_equity}); entry ditolak"
             );
-            if self.guard.is_none() {
-                self.check_saved_kill();
-            }
             self.capital_error_logged = true;
         }
         scoped
@@ -326,11 +394,40 @@ impl EmaRiskLogic {
         account_equity: f64,
         in_position: bool,
     ) -> Action {
-        let equity = self.effective_equity(account_equity);
+        if self.state_write_blocked {
+            return if in_position {
+                Action::Flatten
+            } else {
+                Action::Hold
+            };
+        }
+        // Periksa state disk sekali per bar selama guard belum ada atau bot belum killed
+        // agar kill eksternal, file korup, dan perubahan bot_capital segera berlaku.
+        let saved_state =
+            if self.state_path.is_some() && (self.guard.is_none() || !self.is_killed()) {
+                let Some(loaded) = self.check_saved_state() else {
+                    return if in_position {
+                        Action::Flatten
+                    } else {
+                        Action::Hold
+                    };
+                };
+                if loaded.is_some_and(|s| s.killed) {
+                    return if in_position {
+                        Action::Flatten
+                    } else {
+                        Action::Hold
+                    };
+                }
+                loaded
+            } else {
+                None
+            };
+        let equity = self.effective_equity(account_equity, saved_state);
         match equity {
             Some(eq) => {
                 if self.guard.is_none() {
-                    self.guard = Some(self.init_guard(eq));
+                    self.guard = Some(self.init_guard(eq, saved_state));
                 }
                 if let Some(guard) = self.guard.as_mut() {
                     guard.set_open_positions(u32::from(in_position));
@@ -662,11 +759,17 @@ impl DataActor for EmaRiskStrategy {
     }
 
     fn on_reset(&mut self) -> anyhow::Result<()> {
+        let was_killed = self.logic.is_killed();
+        let was_blocked = self.logic.state_write_blocked;
+        let state_path = self.logic.state_path.clone();
+        let bot_capital = self.logic.bot_capital;
         let mut logic = EmaRiskLogic::new(self.logic.risk, self.logic.cfg.clone())
-            .with_bot_capital(self.logic.bot_capital);
-        if let Some(p) = self.logic.state_path.take() {
+            .with_bot_capital(bot_capital);
+        if let Some(p) = state_path {
             logic = logic.with_state_file(p);
         }
+        logic.manual_kill = was_killed;
+        logic.state_write_blocked = was_blocked;
         self.logic = logic;
         self.pending_stop = None;
         Ok(())
@@ -1056,25 +1159,37 @@ mod tests {
         let dir = state_dir("capital-shortfall");
         let path = dir.join("risk.toml");
 
-        // State tersimpan belum killed: shortfall tidak boleh menimpa file state.
-        let alive = RiskState {
-            start_equity: 1_000.0,
-            killed: false,
-            account_baseline: None,
-        };
-        alive.save(&path).unwrap();
+        // Belum ada state: shortfall tidak boleh membuat atau menulis file state.
         let mut l = EmaRiskLogic::new(risk(), cfg())
             .with_state_file(&path)
             .with_bot_capital(Some(1_000.0));
         let acts = feed(&mut l, &DOWN_THEN_UP, 500.0, false);
         assert!(!acts.iter().any(|a| matches!(a, Action::Enter { .. })));
-        assert_eq!(RiskState::load(&path).unwrap(), Some(alive));
+        assert!(!l.is_killed());
+        assert_eq!(RiskState::load(&path).unwrap(), None);
 
-        // State tersimpan sudah killed: posisi terbuka tetap harus di-flatten.
+        // State tersimpan sudah memiliki baseline >= bot_capital lalu ekuitas turun ke 500:
+        // itu drawdown nyata (50%), wajib memicu kill switch.
+        let alive = RiskState {
+            start_equity: 1_000.0,
+            killed: false,
+            account_baseline: Some(1_000.0),
+            bot_capital: Some(1_000.0),
+        };
+        alive.save(&path).unwrap();
+        let mut l = EmaRiskLogic::new(risk(), cfg())
+            .with_state_file(&path)
+            .with_bot_capital(Some(1_000.0));
+        assert_eq!(l.on_bar(100.0, T0, T0, 500.0, true), Action::Flatten);
+        assert!(l.is_killed());
+        assert!(RiskState::load(&path).unwrap().unwrap().killed);
+
+        // State tersimpan sudah killed: posisi terbuka tetap harus di-flatten dan file utuh.
         let dead = RiskState {
             start_equity: 1_000.0,
             killed: true,
-            account_baseline: None,
+            account_baseline: Some(1_000.0),
+            bot_capital: Some(1_000.0),
         };
         dead.save(&path).unwrap();
         let mut l = EmaRiskLogic::new(risk(), cfg())
@@ -1117,5 +1232,327 @@ mod tests {
         let ts = T0 + 6 * H;
         assert_eq!(l.on_bar(110.0, ts, ts, f64::NAN, true), Action::Flatten);
         assert!(l.is_killed());
+    }
+
+    #[test]
+    fn external_kill_after_first_bar_is_detected_and_not_overwritten() {
+        let dir = state_dir("external-kill-after-start");
+        let path = dir.join("risk.toml");
+        let mut l = EmaRiskLogic::new(risk(), cfg()).with_state_file(&path);
+        feed(&mut l, &DOWN_THEN_UP[..6], 1_000.0, false);
+        assert!(!l.is_killed());
+        assert!(!RiskState::load(&path).unwrap().unwrap().killed);
+
+        // Simulasikan kill switch eksternal dari bot-web.
+        let mut killed_state = RiskState::load(&path).unwrap().unwrap();
+        killed_state.killed = true;
+        killed_state.save(&path).unwrap();
+
+        // Bar ke-7 (cross up): tidak boleh Entry dan tidak boleh menimpa killed = true.
+        let ts = T0 + 6 * H;
+        let action = l.on_bar(110.0, ts, ts, 1_000.0, false);
+        assert_eq!(action, Action::Hold);
+        assert!(l.is_killed());
+        assert!(RiskState::load(&path).unwrap().unwrap().killed);
+
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn external_kill_flattens_open_position_and_persist_is_monotonic() {
+        let dir = state_dir("external-kill-persist");
+        let path = dir.join("risk.toml");
+        let mut l = EmaRiskLogic::new(risk(), cfg())
+            .with_state_file(&path)
+            .with_bot_capital(Some(1_000.0));
+        feed(&mut l, &DOWN_THEN_UP[..6], 10_000.0, false);
+        assert!(!l.is_killed());
+
+        let mut external = RiskState::load(&path).unwrap().unwrap();
+        external.killed = true;
+        external.save(&path).unwrap();
+
+        // Panggil persist langsung saat cache memori masih mengira killed = false.
+        l.baseline_account_equity = Some(9_999.0); // paksa state berbeda dari self.saved
+        l.persist();
+        assert!(l.is_killed());
+        assert!(RiskState::load(&path).unwrap().unwrap().killed);
+
+        let ts = T0 + 6 * H;
+        assert_eq!(l.on_bar(110.0, ts, ts, 10_000.0, true), Action::Flatten);
+        assert!(RiskState::load(&path).unwrap().unwrap().killed);
+
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn check_saved_kill_runs_every_bar_while_guard_is_none_without_shortfall() {
+        let dir = state_dir("check-kill-every-bar");
+        let path = dir.join("risk.toml");
+        let mut l = EmaRiskLogic::new(risk(), cfg())
+            .with_state_file(&path)
+            .with_bot_capital(Some(1_000.0));
+
+        // Bar 1: ekuitas NaN (bukan shortfall bot_capital) -> guard masih None, capital_error_logged = true.
+        assert_eq!(l.on_bar(100.0, T0, T0, f64::NAN, false), Action::Hold);
+        assert!(l.guard.is_none());
+
+        // Kill switch eksternal muncul sebelum bar 2.
+        RiskState {
+            start_equity: 1_000.0,
+            killed: true,
+            account_baseline: Some(10_000.0),
+            bot_capital: Some(1_000.0),
+        }
+        .save(&path)
+        .unwrap();
+
+        // Bar 2 dengan ekuitas normal (tanpa shortfall): tetap harus mendeteksi killed = true.
+        assert_eq!(
+            l.on_bar(100.0, T0 + H, T0 + H, 10_000.0, true),
+            Action::Flatten
+        );
+        assert!(l.is_killed());
+
+        // Juga cek jalur shortfall: bar 1 tanpa state (guard None), lalu bar 2 eksternal killed = true.
+        let path2 = dir.join("risk2.toml");
+        let mut l2 = EmaRiskLogic::new(risk(), cfg())
+            .with_state_file(&path2)
+            .with_bot_capital(Some(1_000.0));
+        assert_eq!(l2.on_bar(100.0, T0, T0, 500.0, false), Action::Hold);
+        assert!(l2.guard.is_none());
+        assert!(!l2.is_killed());
+        RiskState {
+            start_equity: 1_000.0,
+            killed: true,
+            account_baseline: Some(1_000.0),
+            bot_capital: Some(1_000.0),
+        }
+        .save(&path2)
+        .unwrap();
+        assert_eq!(
+            l2.on_bar(100.0, T0 + H, T0 + H, 500.0, true),
+            Action::Flatten
+        );
+        assert!(l2.is_killed());
+
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn corrupt_state_with_bot_capital_does_not_reset_baseline_or_overwrite() {
+        let dir = state_dir("corrupt-capital");
+        let path = dir.join("risk.toml");
+        std::fs::create_dir_all(&dir).unwrap();
+        let corrupt = "bukan toml {";
+        std::fs::write(&path, corrupt).unwrap();
+
+        let mut l = EmaRiskLogic::new(risk(), cfg())
+            .with_state_file(&path)
+            .with_bot_capital(Some(1_000.0));
+        let acts = feed(&mut l, &DOWN_THEN_UP, 10_000.0, false);
+        assert!(!acts.iter().any(|a| matches!(a, Action::Enter { .. })));
+        assert!(l.is_killed());
+        assert_eq!(
+            l.baseline_account_equity, None,
+            "baseline tidak boleh di-reset saat state korup"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            corrupt,
+            "file state korup tidak boleh ditimpa"
+        );
+
+        // Posisi terbuka saat state korup juga wajib di-flatten.
+        let ts = T0 + 20 * H;
+        assert_eq!(l.on_bar(110.0, ts, ts, 10_000.0, true), Action::Flatten);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), corrupt);
+
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn bot_capital_change_against_saved_state_fails_closed() {
+        let dir = state_dir("capital-mismatch");
+        let path = dir.join("risk.toml");
+        std::fs::create_dir_all(&dir).unwrap();
+        let raw = "start_equity = 1000.0\nkilled = false\naccount_baseline = 10000.0\nbot_capital = 1000.0\n";
+        std::fs::write(&path, raw).unwrap();
+
+        // bot_capital dinaikkan dari 1000 -> 2000: wajib fail-closed dan tidak menimpa file.
+        let mut raised = EmaRiskLogic::new(risk(), cfg())
+            .with_state_file(&path)
+            .with_bot_capital(Some(2_000.0));
+        let acts = feed(&mut raised, &DOWN_THEN_UP, 10_000.0, false);
+        assert!(!acts.iter().any(|a| matches!(a, Action::Enter { .. })));
+        assert!(raised.is_killed());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+
+        // bot_capital dihapus (Some(1000.0) -> None): wajib fail-closed dan tidak menimpa file.
+        let mut removed = EmaRiskLogic::new(risk(), cfg())
+            .with_state_file(&path)
+            .with_bot_capital(None);
+        let acts = feed(&mut removed, &DOWN_THEN_UP, 10_000.0, false);
+        assert!(!acts.iter().any(|a| matches!(a, Action::Enter { .. })));
+        assert!(removed.is_killed());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn on_reset_preserves_state_path_bot_capital_and_killed() {
+        let dir = state_dir("on-reset");
+        let path = dir.join("risk.toml");
+        let pair = crate::data::spot_instrument("BTCUSDT").unwrap();
+        let iid = pair.id;
+        let bt = crate::data::bar_type(iid);
+        let mut s = EmaRiskStrategy::new(
+            iid,
+            bt,
+            pair.base_currency,
+            pair.quote_currency,
+            risk(),
+            cfg(),
+            Rc::new(RefCell::new(Journal::default())),
+        )
+        .with_state_file(&path)
+        .with_bot_capital(Some(1_000.0));
+
+        // Kill di memori sebelum state file tertulis: on_reset() tidak boleh menurunkan killed.
+        s.logic.kill();
+        assert!(s.logic.is_killed());
+        DataActor::on_reset(&mut s).unwrap();
+        assert!(
+            s.logic.is_killed(),
+            "on_reset tidak boleh menurunkan status killed"
+        );
+        assert_eq!(s.logic.state_path.as_deref(), Some(path.as_path()));
+        assert_eq!(s.logic.bot_capital, Some(1_000.0));
+
+        // Juga pastikan file state di disk tidak dihapus dan tetap killed = true.
+        let mut s2 = EmaRiskStrategy::new(
+            iid,
+            bt,
+            pair.base_currency,
+            pair.quote_currency,
+            risk(),
+            cfg(),
+            Rc::new(RefCell::new(Journal::default())),
+        )
+        .with_state_file(&path)
+        .with_bot_capital(Some(1_000.0));
+        s2.logic.on_bar(100.0, T0, T0, 10_000.0, false);
+        s2.logic.kill();
+        assert!(RiskState::load(&path).unwrap().unwrap().killed);
+        DataActor::on_reset(&mut s2).unwrap();
+        assert!(s2.logic.is_killed());
+        assert!(RiskState::load(&path).unwrap().unwrap().killed);
+
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn legacy_state_without_bot_capital_fails_closed_for_any_configured_capital() {
+        let dir = state_dir("legacy-cap");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("risk.toml");
+        let raw = "start_equity = 1000.0\nkilled = false\n";
+        std::fs::write(&path, raw).unwrap();
+
+        // Termasuk saat configured == start_equity dan akun sudah rugi (drawdown tidak boleh ter-reset).
+        for (cap, equity) in [(1_000.0, 910.0), (500.0, 910.0), (1_500.0, 10_000.0)] {
+            let mut logic = EmaRiskLogic::new(risk(), cfg())
+                .with_state_file(&path)
+                .with_bot_capital(Some(cap));
+            let acts = feed(&mut logic, &DOWN_THEN_UP, equity, false);
+            assert!(!acts.iter().any(|a| matches!(a, Action::Enter { .. })));
+            assert!(logic.is_killed(), "cap={cap}, equity={equity}");
+            assert_eq!(
+                logic.on_bar(100.0, T0 + 100 * H, T0 + 100 * H, equity, true),
+                Action::Flatten
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+        }
+
+        // State dengan bot_capital tetapi tanpa account_baseline juga wajib fail-closed.
+        let missing_baseline = dir.join("missing_baseline.toml");
+        let mb_raw = "start_equity = 1000.0\nkilled = false\nbot_capital = 1000.0\n";
+        std::fs::write(&missing_baseline, mb_raw).unwrap();
+        let mut mb = EmaRiskLogic::new(risk(), cfg())
+            .with_state_file(&missing_baseline)
+            .with_bot_capital(Some(1_000.0));
+        assert_eq!(mb.on_bar(100.0, T0, T0, 910.0, true), Action::Flatten);
+        assert!(mb.is_killed());
+        assert_eq!(std::fs::read_to_string(&missing_baseline).unwrap(), mb_raw);
+
+        // State legacy HEAD (punya account_baseline tanpa bot_capital) wajib fail-closed saat bot_capital = None.
+        let legacy_head = dir.join("legacy_head.toml");
+        let lh_raw = "start_equity = 1000.0\nkilled = false\naccount_baseline = 10000.0\n";
+        std::fs::write(&legacy_head, lh_raw).unwrap();
+        let mut lh = EmaRiskLogic::new(risk(), cfg())
+            .with_state_file(&legacy_head)
+            .with_bot_capital(None);
+        assert_eq!(lh.on_bar(100.0, T0, T0, 10_000.0, true), Action::Flatten);
+        assert!(lh.is_killed());
+        assert_eq!(std::fs::read_to_string(&legacy_head).unwrap(), lh_raw);
+
+        // Nilai account_baseline / bot_capital invalid lewat check_saved_state() wajib fail-closed.
+        for (idx, bad_toml) in [
+            "start_equity = 1000.0\nkilled = false\naccount_baseline = 0.0\nbot_capital = 1000.0\n",
+            "start_equity = 1000.0\nkilled = false\naccount_baseline = -100.0\nbot_capital = 1000.0\n",
+            "start_equity = 1000.0\nkilled = false\naccount_baseline = nan\nbot_capital = 1000.0\n",
+            "start_equity = 1000.0\nkilled = false\naccount_baseline = inf\nbot_capital = 1000.0\n",
+            "start_equity = 1000.0\nkilled = false\naccount_baseline = 1000.0\nbot_capital = 0.0\n",
+            "start_equity = 1000.0\nkilled = false\naccount_baseline = 1000.0\nbot_capital = -5.0\n",
+            "start_equity = 1000.0\nkilled = false\naccount_baseline = 1000.0\nbot_capital = nan\n",
+            "start_equity = 1000.0\nkilled = false\naccount_baseline = 1000.0\nbot_capital = inf\n",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let bad_path = dir.join(format!("bad_{idx}.toml"));
+            std::fs::write(&bad_path, bad_toml).unwrap();
+            let mut bad_logic = EmaRiskLogic::new(risk(), cfg())
+                .with_state_file(&bad_path)
+                .with_bot_capital(Some(1_000.0));
+            assert_eq!(
+                bad_logic.on_bar(100.0, T0, T0, 1_000.0, true),
+                Action::Flatten,
+                "bad_toml={bad_toml}"
+            );
+            assert!(bad_logic.is_killed(), "bad_toml={bad_toml}");
+            assert_eq!(std::fs::read_to_string(&bad_path).unwrap(), bad_toml);
+        }
+
+        // Input tidak cocok serta NaN/inf pada configured maupun saved ditolak.
+        assert!(!bot_capital_matches(None, Some(1_000.0)));
+        assert!(!bot_capital_matches(None, Some(500.0)));
+        assert!(!bot_capital_matches(None, Some(f64::NAN)));
+        assert!(!bot_capital_matches(Some(1_000.0), None));
+        assert!(!bot_capital_matches(Some(f64::NAN), Some(f64::NAN)));
+        assert!(!bot_capital_matches(
+            Some(f64::INFINITY),
+            Some(f64::INFINITY)
+        ));
+        assert!(bot_capital_matches(Some(1_000.0), Some(1_000.0)));
+        assert!(bot_capital_matches(None, None));
+
+        // Jika persist() memicu kill pada bar Hold saat in_position = true, wajib Flatten di bar yang sama.
+        // Buat direktori pada file `.lock` (bukan `hold_path`) agar check_saved_state() lolos
+        // dan kegagalan benar-benar terjadi di persist().
+        let hold_dir = dir.join("hold-kill");
+        std::fs::create_dir_all(&hold_dir).unwrap();
+        let hold_path = hold_dir.join("risk.toml");
+        std::fs::create_dir_all(hold_dir.join(".risk.toml.lock")).unwrap();
+        let mut hold_logic = EmaRiskLogic::new(risk(), cfg()).with_state_file(&hold_path);
+        assert_eq!(
+            hold_logic.on_bar(100.0, T0, T0, 1_000.0, true),
+            Action::Flatten
+        );
+        assert!(hold_logic.is_killed());
+        assert!(!hold_logic.state_write_blocked);
+
+        std::fs::remove_dir_all(dir).ok();
     }
 }

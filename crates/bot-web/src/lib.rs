@@ -1,13 +1,140 @@
-//! Backend dashboard. Fase 2 menambah frontend Leptos, data live lewat WebSocket, dan login.
-use axum::{Json, Router, extract::State, response::Html, routing::get};
-use bot_core::config::{BotConfig, Mode};
-use serde::Serialize;
+//! Backend dashboard Fase 2 berbasis Axum 0.8.9 dengan autentikasi fail-closed,
+//! CSRF per sesi, rate limit login, dan kill switch atomik dua langkah.
+//! Kompilasi frontend Leptos WASM belum dijalankan karena toolchain belum terpasang.
+pub mod auth;
+pub mod state_file;
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
+
+use axum::{
+    Json, Router,
+    extract::{ConnectInfo, DefaultBodyLimit, Request, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    middleware::{self, Next},
+    response::{Html, IntoResponse, Redirect, Response},
+    routing::{get, post},
+};
+use bot_core::config::{BotConfig, Mode};
+use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+use tokio::sync::Mutex;
+
+use crate::auth::{
+    AuthConfig, AuthConfigError, LoginRateLimiter, SessionInfo, SessionStore,
+    extract_session_token, parse_env_bool,
+};
+use crate::state_file::{KillError, RiskStateDto, activate_kill_switch, read_risk_state};
+
+pub const DEFAULT_BIND_ADDR: &str = "127.0.0.1:8080";
+const MAX_BODY_BYTES: usize = 8 * 1024;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const CSP_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<BotConfig>,
     pub mode: Mode,
+    pub auth: AuthConfig,
+    pub sessions: SessionStore,
+    pub rate_limiter: LoginRateLimiter,
+    pub state_file_lock: Arc<Mutex<()>>,
+    pub state_path: PathBuf,
+    pub enforce_loopback_host: bool,
+}
+
+impl AppState {
+    pub fn new(config: Arc<BotConfig>, mode: Mode, auth: AuthConfig) -> Self {
+        let state_path = PathBuf::from(&config.strategy.state_path);
+        Self {
+            config,
+            mode,
+            auth,
+            sessions: SessionStore::default(),
+            rate_limiter: LoginRateLimiter::default(),
+            state_file_lock: Arc::new(Mutex::new(())),
+            state_path,
+            enforce_loopback_host: false,
+        }
+    }
+
+    pub fn with_state_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.state_path = path.into();
+        self
+    }
+
+    pub fn with_rate_limiter(mut self, limiter: LoginRateLimiter) -> Self {
+        self.rate_limiter = limiter;
+        self
+    }
+
+    /// Tolak header `Host` non-loopback untuk meredam serangan DNS rebinding saat HTTP lokal.
+    pub fn with_loopback_host_check(mut self, enabled: bool) -> Self {
+        self.enforce_loopback_host = enabled;
+        self
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum BindAddrError {
+    #[error("alamat bind '{0}' tidak valid; gunakan format host:port seperti 127.0.0.1:8080")]
+    InvalidFormat(String),
+    #[error(
+        "alamat bind non-loopback '{0}' ditolak; gunakan 127.0.0.1, [::1], atau localhost (atau set WEB_ALLOW_NON_LOOPBACK=true)"
+    )]
+    NonLoopbackRejected(String),
+    #[error(transparent)]
+    InvalidEnvBool(#[from] AuthConfigError),
+}
+
+/// Validasi host wajib loopback kecuali `allow_non_loopback == true`.
+pub fn validate_bind_addr(
+    addr: &str,
+    allow_non_loopback: bool,
+) -> Result<SocketAddr, BindAddrError> {
+    let trimmed = addr.trim();
+    if let Ok(socket_addr) = trimmed.parse::<SocketAddr>() {
+        if !allow_non_loopback && !socket_addr.ip().is_loopback() {
+            return Err(BindAddrError::NonLoopbackRejected(trimmed.to_string()));
+        }
+        return Ok(socket_addr);
+    }
+
+    if let Some((host, port_str)) = trimmed.rsplit_once(':')
+        && host.eq_ignore_ascii_case("localhost")
+    {
+        let port: u16 = port_str
+            .parse()
+            .map_err(|_| BindAddrError::InvalidFormat(trimmed.to_string()))?;
+        return Ok(SocketAddr::from(([127, 0, 0, 1], port)));
+    }
+
+    if trimmed.contains(':') && !allow_non_loopback {
+        return Err(BindAddrError::NonLoopbackRejected(trimmed.to_string()));
+    }
+    Err(BindAddrError::InvalidFormat(trimmed.to_string()))
+}
+
+pub fn resolve_bind_addr_from_env() -> Result<SocketAddr, BindAddrError> {
+    let addr = std::env::var("WEB_ADDR").unwrap_or_else(|_| DEFAULT_BIND_ADDR.to_string());
+    let allow_raw = std::env::var("WEB_ALLOW_NON_LOOPBACK").ok();
+    let allow_non_loopback = parse_env_bool("WEB_ALLOW_NON_LOOPBACK", allow_raw.as_deref())?;
+    validate_bind_addr(&addr, allow_non_loopback)
+}
+
+/// Pastikan bind non-loopback selalu disertai cookie `Secure`.
+pub fn ensure_secure_cookie_for_bind(
+    addr: SocketAddr,
+    cookie_secure: bool,
+) -> Result<(), &'static str> {
+    if !addr.ip().is_loopback() && !cookie_secure {
+        return Err(
+            "WEB_COOKIE_SECURE=true wajib diisi saat dashboard di-bind ke alamat non-loopback",
+        );
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -23,63 +150,487 @@ struct Status {
     live_trading: bool,
 }
 
+#[derive(Serialize)]
+struct ErrorBody {
+    error: &'static str,
+}
+
+#[derive(Deserialize)]
+struct LoginRequest {
+    username: String,
+    password: String,
+}
+
+#[derive(Serialize)]
+struct LoginResponse {
+    ok: bool,
+    username: String,
+    csrf_token: String,
+}
+
+#[derive(Deserialize)]
+struct KillRequest {
+    confirm: bool,
+}
+
+#[derive(Serialize)]
+struct KillResponse {
+    ok: bool,
+    killed: bool,
+    start_equity: f64,
+    account_baseline: Option<f64>,
+    bot_capital: Option<f64>,
+}
+
+#[derive(Serialize)]
+struct OkResponse {
+    ok: bool,
+}
+
+#[derive(Serialize)]
+struct RiskConfigDto {
+    risk_per_trade: f64,
+    max_daily_loss: f64,
+    max_total_drawdown: f64,
+    max_open_positions: u32,
+    fee_rate: f64,
+}
+
+#[derive(Serialize)]
+struct StrategySummaryDto {
+    ema_fast: usize,
+    ema_slow: usize,
+    stop_loss_pct: f64,
+    max_data_age_intervals: u64,
+}
+
+#[derive(Serialize)]
+struct StateResponse {
+    username: String,
+    csrf_token: String,
+    session_expires_at: i64,
+    checked_at: i64,
+    mode: String,
+    symbol: String,
+    timeframe: String,
+    live_trading: bool,
+    bot_capital: Option<f64>,
+    risk: RiskConfigDto,
+    strategy: StrategySummaryDto,
+    state_available: bool,
+    state_status: &'static str,
+    state_message: Option<&'static str>,
+    risk_state: Option<RiskStateDto>,
+    db_connected: bool,
+}
+
 pub fn app(state: AppState) -> Router {
     Router::new()
-        .route("/", get(index))
         .route("/api/health", get(|| async { Json(Health { ok: true }) }))
-        .route("/api/status", get(status))
+        .route("/login", get(login_page))
+        .route("/api/login", post(login_handler))
+        .route("/static/styles.css", get(styles_css))
+        .route("/static/login.js", get(login_js))
+        .route("/static/dashboard.js", get(dashboard_js))
+        .route("/static/chart-adapter.js", get(chart_adapter_js))
+        .route("/", get(index))
+        .route("/api/status", get(status_handler))
+        .route("/api/state", get(state_handler))
+        .route("/api/kill", post(kill_handler))
+        .route("/api/logout", post(logout_handler))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            validate_loopback_host,
+        ))
+        .layer(middleware::from_fn(request_timeout))
+        .layer(middleware::from_fn(security_headers))
         .with_state(state)
 }
 
-async fn index() -> Html<&'static str> {
-    Html(include_str!("../static/index.html"))
+async fn validate_loopback_host(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if state.enforce_loopback_host {
+        let mut hosts = req.headers().get_all(header::HOST).iter();
+        let has_host = match hosts.next() {
+            Some(raw_host) => {
+                if hosts.next().is_some() {
+                    return api_error(StatusCode::FORBIDDEN, "Header Host tidak valid.");
+                }
+                let Ok(host) = raw_host.to_str() else {
+                    return api_error(StatusCode::FORBIDDEN, "Header Host tidak valid.");
+                };
+                if !is_loopback_host_header(host) {
+                    return api_error(StatusCode::FORBIDDEN, "Header Host tidak diizinkan.");
+                }
+                true
+            }
+            None => false,
+        };
+        let has_authority = match req.uri().authority() {
+            Some(authority) => {
+                if !is_loopback_host_header(authority.as_str()) {
+                    return api_error(StatusCode::FORBIDDEN, "Header Host tidak diizinkan.");
+                }
+                true
+            }
+            None => false,
+        };
+        if !has_host && !has_authority {
+            return api_error(StatusCode::FORBIDDEN, "Header Host wajib diisi.");
+        }
+    }
+    next.run(req).await
 }
 
-async fn status(State(s): State<AppState>) -> Json<Status> {
+fn is_valid_port(port: &str) -> bool {
+    !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
+}
+
+fn is_loopback_host_header(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((ip, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        let port_ok = tail.is_empty() || tail.strip_prefix(':').is_some_and(is_valid_port);
+        return ip == "::1" && port_ok;
+    }
+    let (host, port_ok) = match trimmed.split_once(':') {
+        Some((h, p)) => (h, is_valid_port(p)),
+        None => (trimmed, true),
+    };
+    port_ok && (host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1")
+}
+
+async fn request_timeout(req: Request, next: Next) -> Response {
+    match tokio::time::timeout(REQUEST_TIMEOUT, next.run(req)).await {
+        Ok(res) => res,
+        Err(_) => api_error(
+            StatusCode::REQUEST_TIMEOUT,
+            "Waktu permintaan melebihi batas.",
+        ),
+    }
+}
+
+async fn security_headers(req: Request, next: Next) -> Response {
+    let is_static = req.uri().path().starts_with("/static/");
+    let mut res = next.run(req).await;
+    let headers = res.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(CSP_POLICY),
+    );
+    headers.insert(
+        "permissions-policy",
+        HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
+    );
+    if is_static {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    } else {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    res
+}
+
+async fn login_page() -> Html<&'static str> {
+    Html(include_str!("../static/login.html"))
+}
+
+async fn styles_css() -> Response {
+    asset_response(
+        "text/css; charset=utf-8",
+        include_str!("../static/styles.css"),
+    )
+}
+
+async fn login_js() -> Response {
+    asset_response(
+        "application/javascript; charset=utf-8",
+        include_str!("../static/login.js"),
+    )
+}
+
+async fn dashboard_js() -> Response {
+    asset_response(
+        "application/javascript; charset=utf-8",
+        include_str!("../static/dashboard.js"),
+    )
+}
+
+async fn chart_adapter_js() -> Response {
+    asset_response(
+        "application/javascript; charset=utf-8",
+        include_str!("../static/chart-adapter.js"),
+    )
+}
+
+fn asset_response(content_type: &'static str, body: &'static str) -> Response {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, HeaderValue::from_static(content_type))],
+        body,
+    )
+        .into_response()
+}
+
+async fn index(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    if authenticated_session(&s, &headers).is_none() {
+        return Redirect::to("/login").into_response();
+    }
+    Html(include_str!("../static/index.html")).into_response()
+}
+
+async fn status_handler(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    if authenticated_session(&s, &headers).is_none() {
+        return api_error(StatusCode::UNAUTHORIZED, "Autentikasi diperlukan.");
+    }
     Json(Status {
         mode: format!("{:?}", s.mode).to_lowercase(),
         symbol: s.config.symbol.clone(),
         timeframe: s.config.timeframe.clone(),
         live_trading: s.mode == Mode::Live,
     })
+    .into_response()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use axum::body::Body;
-    use axum::http::{Request, StatusCode};
-    use http_body_util::BodyExt;
-    use tower::ServiceExt;
+async fn state_handler(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    let Some((_token, session)) = authenticated_session(&s, &headers) else {
+        return api_error(StatusCode::UNAUTHORIZED, "Autentikasi diperlukan.");
+    };
 
-    fn state() -> AppState {
-        let cfg =
-            BotConfig::from_toml_str(include_str!("../../../config/bot.example.toml")).unwrap();
-        AppState {
-            mode: cfg.effective_mode(None).unwrap(),
-            config: Arc::new(cfg),
+    let state_path = s.state_path.clone();
+    let view = tokio::task::spawn_blocking(move || read_risk_state(&state_path))
+        .await
+        .unwrap_or(state_file::RiskStateView {
+            state_available: false,
+            state_status: "unreadable",
+            state_message: Some("File state risiko tidak dapat dibaca."),
+            risk_state: None,
+        });
+
+    let cfg = &s.config;
+    Json(StateResponse {
+        username: session.username,
+        csrf_token: session.csrf_token,
+        session_expires_at: session.expires_at_unix,
+        checked_at: OffsetDateTime::now_utc().unix_timestamp(),
+        mode: format!("{:?}", s.mode).to_lowercase(),
+        symbol: cfg.symbol.clone(),
+        timeframe: cfg.timeframe.clone(),
+        live_trading: s.mode == Mode::Live,
+        bot_capital: cfg.strategy.bot_capital,
+        risk: RiskConfigDto {
+            risk_per_trade: cfg.risk.risk_per_trade,
+            max_daily_loss: cfg.risk.max_daily_loss,
+            max_total_drawdown: cfg.risk.max_total_drawdown,
+            max_open_positions: cfg.risk.max_open_positions,
+            fee_rate: cfg.risk.fee_rate,
+        },
+        strategy: StrategySummaryDto {
+            ema_fast: cfg.strategy.ema_fast,
+            ema_slow: cfg.strategy.ema_slow,
+            stop_loss_pct: cfg.strategy.stop_loss_pct,
+            max_data_age_intervals: cfg.strategy.max_data_age_intervals,
+        },
+        state_available: view.state_available,
+        state_status: view.state_status,
+        state_message: view.state_message,
+        risk_state: view.risk_state,
+        db_connected: false,
+    })
+    .into_response()
+}
+
+async fn login_handler(State(s): State<AppState>, req: Request) -> Response {
+    let client_key = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip().to_string())
+        .unwrap_or_else(|| "local".to_string());
+
+    if let Some(retry_after) = s.rate_limiter.check_blocked(&client_key) {
+        let mut res = api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Terlalu banyak percobaan login gagal. Coba lagi nanti.",
+        );
+        if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
+            res.headers_mut().insert(header::RETRY_AFTER, val);
+        }
+        return res;
+    }
+
+    if !is_json_content_type(req.headers()) {
+        return api_error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Content-Type wajib application/json.",
+        );
+    }
+
+    let bytes = match axum::body::to_bytes(req.into_body(), MAX_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(_) => {
+            return api_error(StatusCode::BAD_REQUEST, "Body permintaan tidak valid.");
+        }
+    };
+    let payload: LoginRequest = match serde_json::from_slice(&bytes) {
+        Ok(p) => p,
+        Err(_) => {
+            return api_error(StatusCode::BAD_REQUEST, "Format JSON login tidak valid.");
+        }
+    };
+
+    if !s.auth.verify(&payload.username, &payload.password) {
+        s.rate_limiter.record_failure(&client_key);
+        return api_error(StatusCode::UNAUTHORIZED, "Nama pengguna atau sandi salah.");
+    }
+
+    s.rate_limiter.reset(&client_key);
+    let created = match s.sessions.create(s.auth.username()) {
+        Ok(c) => c,
+        Err(_) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Gagal membuat sesi autentikasi.",
+            );
+        }
+    };
+
+    let mut res = Json(LoginResponse {
+        ok: true,
+        username: created.info.username,
+        csrf_token: created.info.csrf_token,
+    })
+    .into_response();
+    if let Ok(cookie) = HeaderValue::from_str(&s.auth.session_cookie_header(&created.token)) {
+        res.headers_mut().insert(header::SET_COOKIE, cookie);
+    }
+    res
+}
+
+async fn kill_handler(State(s): State<AppState>, req: Request) -> Response {
+    let Some((_token, session)) = authenticated_session(&s, req.headers()) else {
+        return api_error(StatusCode::UNAUTHORIZED, "Autentikasi diperlukan.");
+    };
+    if !is_json_content_type(req.headers()) {
+        return api_error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Content-Type wajib application/json.",
+        );
+    }
+    if !verify_csrf_header(req.headers(), &session) {
+        return api_error(StatusCode::FORBIDDEN, "Token CSRF tidak valid atau hilang.");
+    }
+
+    let bytes = match axum::body::to_bytes(req.into_body(), MAX_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(_) => {
+            return api_error(StatusCode::BAD_REQUEST, "Body permintaan tidak valid.");
+        }
+    };
+    let payload: KillRequest = match serde_json::from_slice(&bytes) {
+        Ok(p) => p,
+        Err(_) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "Konfirmasi eksplisit {\"confirm\":true} wajib dikirim.",
+            );
+        }
+    };
+    if !payload.confirm {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "Konfirmasi eksplisit {\"confirm\":true} wajib dikirim.",
+        );
+    }
+
+    let _guard = s.state_file_lock.lock().await;
+    let state_path = s.state_path.clone();
+    let result = tokio::task::spawn_blocking(move || activate_kill_switch(&state_path))
+        .await
+        .unwrap_or(Err(KillError::Io));
+
+    match result {
+        Ok(updated) => Json(KillResponse {
+            ok: true,
+            killed: updated.killed,
+            start_equity: updated.start_equity,
+            account_baseline: updated.account_baseline,
+            bot_capital: updated.bot_capital,
+        })
+        .into_response(),
+        Err(err @ KillError::Missing) => api_error(StatusCode::CONFLICT, err.safe_message()),
+        Err(err @ (KillError::Unsafe | KillError::Corrupt)) => {
+            api_error(StatusCode::UNPROCESSABLE_ENTITY, err.safe_message())
+        }
+        Err(err @ KillError::Busy) => {
+            api_error(StatusCode::SERVICE_UNAVAILABLE, err.safe_message())
+        }
+        Err(err @ KillError::Io) => {
+            api_error(StatusCode::INTERNAL_SERVER_ERROR, err.safe_message())
         }
     }
+}
 
-    #[tokio::test]
-    async fn health_ok() {
-        let res = app(state())
-            .oneshot(Request::get("/api/health").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(res.status(), StatusCode::OK);
+async fn logout_handler(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    let Some((token, session)) = authenticated_session(&s, &headers) else {
+        return api_error(StatusCode::UNAUTHORIZED, "Autentikasi diperlukan.");
+    };
+    if !is_json_content_type(&headers) {
+        return api_error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Content-Type wajib application/json.",
+        );
+    }
+    if !verify_csrf_header(&headers, &session) {
+        return api_error(StatusCode::FORBIDDEN, "Token CSRF tidak valid atau hilang.");
     }
 
-    #[tokio::test]
-    async fn status_reports_demo_and_not_live() {
-        let res = app(state())
-            .oneshot(Request::get("/api/status").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        let body = res.into_body().collect().await.unwrap().to_bytes();
-        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(v["mode"], "demo");
-        assert_eq!(v["live_trading"], false);
-        assert_eq!(v["symbol"], "BTCUSDT");
+    s.sessions.remove(&token);
+    let mut res = Json(OkResponse { ok: true }).into_response();
+    if let Ok(cookie) = HeaderValue::from_str(&s.auth.clear_session_cookie_header()) {
+        res.headers_mut().insert(header::SET_COOKIE, cookie);
     }
+    res
+}
+
+fn authenticated_session(state: &AppState, headers: &HeaderMap) -> Option<(String, SessionInfo)> {
+    let cookie_header = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
+    let token = extract_session_token(cookie_header)?;
+    let info = state.sessions.get(&token)?;
+    Some((token, info))
+}
+
+fn verify_csrf_header(headers: &HeaderMap, session: &SessionInfo) -> bool {
+    headers
+        .get("x-csrf-token")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|provided| session.verify_csrf(provided))
+}
+
+fn is_json_content_type(headers: &HeaderMap) -> bool {
+    let Some(raw) = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    let media_type = raw.split(';').next().unwrap_or("").trim();
+    media_type.eq_ignore_ascii_case("application/json")
+}
+
+fn api_error(status: StatusCode, error: &'static str) -> Response {
+    (status, Json(ErrorBody { error })).into_response()
 }
