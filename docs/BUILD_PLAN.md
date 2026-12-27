@@ -13,16 +13,19 @@ Prompt untuk memulai tiap fase di Claude Code ada di `docs/PROMPTS.md`.
   (state restart, `bot_capital`, tes E2E) belum ditinjau ulang. Jalankan risk-judge lagi sebelum demo.
 - **Fase 2:** baru persistensi state risiko ke file. DB, dashboard, Telegram, dan metrik belum dimulai;
   migrasi dan Docker menunggu persetujuan pemilik.
-- **Fase 0:** item milik pemilik (KYC, kunci API demo, `config/bot.toml`) belum dikonfirmasi.
+- **Fase 0:** dependensi, tes kerangka, `config/bot.toml` (`mode = "demo"`), kerangka `.env` (`chmod 600`),
+  dan KYC Bybit global sudah selesai (27 Des 2026). Tinggal membuat dan mengisi kunci API **demo** HMAC
+  (`BYBIT_DEMO_API_KEY` dan `BYBIT_DEMO_API_SECRET`) di `.env` (`nautilus-bybit` 0.71.0 hanya mendukung HMAC, bukan RSA).
 
 ## Fase 0 — Persiapan (dikerjakan pemilik)
 
-- [ ] Semua dependensi wajib di `docs/DEPENDENCIES.md` terpasang; `scripts/check-deps` lolos.
-- [ ] Kerangka ini lolos: `cargo test` dan `cargo test -p bot-engine`.
-- [ ] Akun Bybit global lolos KYC dari Indonesia (belum terverifikasi oleh siapa pun).
-- [ ] Kunci API **demo** dibuat sendiri (Read-Write, hanya Spot Trade, tanpa Withdraw/Transfer, diikat IP),
+- [x] Semua dependensi wajib di `docs/DEPENDENCIES.md` terpasang; `scripts/check-deps` lolos.
+- [x] Kerangka ini lolos: `cargo test` dan `cargo test -p bot-engine`.
+- [x] Akun Bybit global lolos KYC dari Indonesia (dikonfirmasi pemilik, 27 Des 2026).
+- [ ] Kunci API **demo** dibuat sendiri (System-generated / HMAC — `nautilus-bybit` 0.71.0 hanya mendukung HMAC, bukan RSA;
+      Read-Write, hanya Spot Trade, tanpa Withdraw/Transfer, diikat IP),
       lalu diisi ke `.env` sebagai `BYBIT_DEMO_API_KEY` dan `BYBIT_DEMO_API_SECRET`.
-- [ ] `cp config/bot.example.toml config/bot.toml` (mode tetap `"demo"`).
+- [x] `cp config/bot.example.toml config/bot.toml` (mode tetap `"demo"`).
 
 ## Fase 1 — Fondasi engine dan strategi sendiri
 
