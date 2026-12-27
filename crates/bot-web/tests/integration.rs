@@ -1027,3 +1027,202 @@ fn static_assets_contain_no_em_dash_or_inline_script_or_cdn_or_inner_html() {
         }
     }
 }
+
+// ---- Endpoint database (tanpa PostgreSQL nyata) ----
+
+const DB_PATHS: [&str; 4] = ["/api/positions", "/api/pnl", "/api/trades", "/api/audit"];
+
+/// Pool lazy ke port yang tidak dipakai: tidak pernah terhubung, tidak boleh panik/hang.
+fn dead_pool() -> bot_db::PgPool {
+    bot_db::connect_lazy("postgres://bot:x@127.0.0.1:1/bot").expect("pool lazy")
+}
+
+async fn get_with_cookie(
+    router: &axum::Router,
+    path: &str,
+    cookie: Option<&str>,
+) -> axum::response::Response {
+    let mut req = Request::get(path);
+    if let Some(c) = cookie {
+        req = req.header(header::COOKIE, c);
+    }
+    router
+        .clone()
+        .oneshot(req.body(Body::empty()).unwrap())
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn db_endpoints_require_auth() {
+    let dir = TempDir::new("db-auth");
+    let router = app(make_state(&dir.join("risk_state.toml"), false));
+    for path in DB_PATHS {
+        let res = get_with_cookie(&router, path, None).await;
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{path}");
+        assert_eq!(body_json(res).await["error"], "Autentikasi diperlukan.");
+    }
+}
+
+#[tokio::test]
+async fn db_endpoints_return_503_without_db() {
+    let dir = TempDir::new("db-none");
+    let router = app(make_state(&dir.join("risk_state.toml"), false));
+    let (cookie, _csrf) = login_and_extract(&router).await;
+    for path in DB_PATHS {
+        let res = get_with_cookie(&router, path, Some(&cookie)).await;
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+        assert_security_headers(res.headers());
+        assert_eq!(body_json(res).await["error"], "Database tidak tersedia.");
+    }
+}
+
+#[tokio::test]
+async fn db_endpoints_return_503_with_unreachable_db_without_leaking() {
+    let dir = TempDir::new("db-dead");
+    let router = app(make_state(&dir.join("risk_state.toml"), false).with_db(dead_pool()));
+    let (cookie, _csrf) = login_and_extract(&router).await;
+    for path in DB_PATHS {
+        let res = get_with_cookie(&router, path, Some(&cookie)).await;
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+        let text = body_json(res).await.to_string();
+        assert!(
+            !text.contains("127.0.0.1") && !text.contains("postgres"),
+            "{text}"
+        );
+        assert!(text.contains("Database tidak tersedia."), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn db_endpoints_validate_query_params_strictly() {
+    let dir = TempDir::new("db-params");
+    let router = app(make_state(&dir.join("risk_state.toml"), false));
+    let (cookie, _csrf) = login_and_extract(&router).await;
+    for path in [
+        "/api/positions?open=maybe",
+        "/api/positions?open=1",
+        "/api/positions?limit=abc",
+        "/api/positions?limit=1&limit=2",
+        "/api/positions?bogus=1",
+        "/api/trades?open=true",
+        "/api/trades?limit=1.5",
+        "/api/audit?limit=",
+        "/api/pnl?limit=5",
+    ] {
+        let res = get_with_cookie(&router, path, Some(&cookie)).await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{path}");
+    }
+    // Parameter valid tetap sampai ke cek database (503, bukan 400).
+    let ok = get_with_cookie(&router, "/api/positions?open=true&limit=10", Some(&cookie)).await;
+    assert_eq!(ok.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn db_endpoints_are_get_only() {
+    let dir = TempDir::new("db-post");
+    let router = app(make_state(&dir.join("risk_state.toml"), false));
+    let (cookie, csrf) = login_and_extract(&router).await;
+    for path in DB_PATHS {
+        let res = router
+            .clone()
+            .oneshot(
+                Request::post(path)
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::METHOD_NOT_ALLOWED, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn state_reports_db_connected_false_without_or_with_dead_db() {
+    let dir = TempDir::new("db-state");
+    for dead in [false, true] {
+        let mut st = make_state(&dir.join("risk_state.toml"), false);
+        if dead {
+            st = st.with_db(dead_pool());
+        }
+        let router = app(st);
+        let (cookie, _csrf) = login_and_extract(&router).await;
+        let res = get_with_cookie(&router, "/api/state", Some(&cookie)).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(body_json(res).await["db_connected"], false, "dead={dead}");
+    }
+}
+
+#[tokio::test]
+async fn kill_succeeds_even_when_db_is_unreachable() {
+    let dir = TempDir::new("db-kill");
+    let path = dir.join("risk_state.toml");
+    RiskState {
+        start_equity: 1000.0,
+        killed: false,
+        account_baseline: None,
+        bot_capital: None,
+    }
+    .save(&path)
+    .unwrap();
+    let router = app(make_state(&path, false).with_db(dead_pool()));
+    let (cookie, csrf) = login_and_extract(&router).await;
+    let res = tokio::time::timeout(
+        Duration::from_secs(3),
+        router.clone().oneshot(
+            Request::post("/api/kill")
+                .header(header::COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "confirm": true }).to_string()))
+                .unwrap(),
+        ),
+    )
+    .await
+    .expect("kill tidak boleh menunggu DB")
+    .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(body_json(res).await["killed"], true);
+    assert!(RiskState::load(&path).unwrap().unwrap().killed);
+}
+
+#[test]
+fn static_assets_wire_db_views_without_inner_html() {
+    let index = include_str!("../static/index.html");
+    let js = include_str!("../static/dashboard.js");
+    for id in ["positions-body", "trades-body", "pnl-list"] {
+        assert!(index.contains(id), "{id}");
+    }
+    for api in [
+        "/api/positions",
+        "/api/trades",
+        "/api/pnl",
+        "Database tidak tersedia",
+    ] {
+        assert!(js.contains(api), "{api}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "butuh PostgreSQL nyata (DATABASE_URL) yang sudah termigrasi; jalankan manual"]
+async fn db_endpoints_return_items_with_real_db() {
+    let dir = TempDir::new("db-real");
+    let pool = bot_db::pool_from_env().expect("DATABASE_URL wajib untuk tes ini");
+    let router = app(make_state(&dir.join("risk_state.toml"), false).with_db(pool));
+    let (cookie, _csrf) = login_and_extract(&router).await;
+    for path in [
+        "/api/positions?open=true",
+        "/api/trades?limit=5",
+        "/api/audit",
+    ] {
+        let res = get_with_cookie(&router, path, Some(&cookie)).await;
+        assert_eq!(res.status(), StatusCode::OK, "{path}");
+        assert!(body_json(res).await["items"].is_array());
+    }
+    let res = get_with_cookie(&router, "/api/pnl", Some(&cookie)).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(body_json(res).await["realized_pnl"].is_number());
+}

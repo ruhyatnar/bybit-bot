@@ -551,13 +551,13 @@ impl EmaRiskStrategy {
         }
     }
 
-    /// Lihat [`EmaRiskLogic::with_state_file`]. Untuk demo/testnet/live; backtest tanpa ini.
+    /// Lihat [`EmaRiskLogic::with_state_file`]. Untuk demo/live; backtest tanpa ini.
     pub fn with_state_file(mut self, path: impl Into<PathBuf>) -> Self {
         self.logic = self.logic.with_state_file(path);
         self
     }
 
-    /// Lihat [`EmaRiskLogic::with_bot_capital`]. Untuk demo/testnet/live; backtest tanpa ini.
+    /// Lihat [`EmaRiskLogic::with_bot_capital`]. Untuk demo/live; backtest tanpa ini.
     pub fn with_bot_capital(mut self, bot_capital: Option<f64>) -> Self {
         self.logic = self.logic.with_bot_capital(bot_capital);
         self

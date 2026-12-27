@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bot_core::config::BotConfig;
 use bot_web::auth::AuthConfig;
@@ -20,8 +21,20 @@ async fn main() -> anyhow::Result<()> {
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!("dashboard mendengarkan di http://{addr}");
-    let state = AppState::new(Arc::new(cfg), mode, auth)
+    let mut state = AppState::new(Arc::new(cfg), mode, auth)
         .with_loopback_host_check(addr.ip().is_loopback() && !cookie_secure);
+    // Database opsional: tanpa DATABASE_URL dashboard tetap jalan. Migrasi tidak dijalankan otomatis.
+    if let Some(pool) = bot_db::pool_from_env() {
+        // Salinan best-effort state risiko ke DB; file state tetap sumber utama.
+        bot_db::spawn_risk_state_sync(
+            pool.clone(),
+            state.state_path.clone(),
+            Duration::from_secs(30),
+        );
+        state = state.with_db(pool);
+    } else {
+        tracing::warn!("DATABASE_URL tidak tersedia; dashboard berjalan tanpa database");
+    }
     axum::serve(
         listener,
         app(state).into_make_service_with_connect_info::<SocketAddr>(),

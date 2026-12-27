@@ -2,6 +2,7 @@
 //! CSRF per sesi, rate limit login, dan kill switch atomik dua langkah.
 //! Kompilasi frontend Leptos WASM belum dijalankan karena toolchain belum terpasang.
 pub mod auth;
+mod db_api;
 pub mod state_file;
 
 use std::net::SocketAddr;
@@ -31,6 +32,13 @@ use crate::state_file::{KillError, RiskStateDto, activate_kill_switch, read_risk
 pub const DEFAULT_BIND_ADDR: &str = "127.0.0.1:8080";
 const MAX_BODY_BYTES: usize = 8 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+/// Batas ping DB di /api/state; lewat batas dianggap DB tidak tersedia.
+const DB_PING_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Hasil `check` true hanya bila selesai sebelum `limit`.
+async fn within(limit: Duration, check: impl std::future::Future<Output = bool>) -> bool {
+    tokio::time::timeout(limit, check).await.unwrap_or(false)
+}
 const CSP_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 
 #[derive(Clone)]
@@ -43,6 +51,8 @@ pub struct AppState {
     pub state_file_lock: Arc<Mutex<()>>,
     pub state_path: PathBuf,
     pub enforce_loopback_host: bool,
+    /// Pool PostgreSQL opsional; `None` berarti dashboard berjalan tanpa database.
+    pub db: Option<bot_db::PgPool>,
 }
 
 impl AppState {
@@ -57,7 +67,13 @@ impl AppState {
             state_file_lock: Arc::new(Mutex::new(())),
             state_path,
             enforce_loopback_host: false,
+            db: None,
         }
+    }
+
+    pub fn with_db(mut self, pool: bot_db::PgPool) -> Self {
+        self.db = Some(pool);
+        self
     }
 
     pub fn with_state_path(mut self, path: impl Into<PathBuf>) -> Self {
@@ -236,6 +252,10 @@ pub fn app(state: AppState) -> Router {
         .route("/", get(index))
         .route("/api/status", get(status_handler))
         .route("/api/state", get(state_handler))
+        .route("/api/positions", get(db_api::positions_handler))
+        .route("/api/pnl", get(db_api::pnl_handler))
+        .route("/api/trades", get(db_api::trades_handler))
+        .route("/api/audit", get(db_api::audit_handler))
         .route("/api/kill", post(kill_handler))
         .route("/api/logout", post(logout_handler))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
@@ -398,7 +418,7 @@ async fn status_handler(State(s): State<AppState>, headers: HeaderMap) -> Respon
         return api_error(StatusCode::UNAUTHORIZED, "Autentikasi diperlukan.");
     }
     Json(Status {
-        mode: format!("{:?}", s.mode).to_lowercase(),
+        mode: s.mode.as_str().to_string(),
         symbol: s.config.symbol.clone(),
         timeframe: s.config.timeframe.clone(),
         live_trading: s.mode == Mode::Live,
@@ -421,13 +441,18 @@ async fn state_handler(State(s): State<AppState>, headers: HeaderMap) -> Respons
             risk_state: None,
         });
 
+    let db_connected = match &s.db {
+        Some(pool) => within(DB_PING_TIMEOUT, bot_db::ping(pool)).await,
+        None => false,
+    };
+
     let cfg = &s.config;
     Json(StateResponse {
         username: session.username,
         csrf_token: session.csrf_token,
         session_expires_at: session.expires_at_unix,
         checked_at: OffsetDateTime::now_utc().unix_timestamp(),
-        mode: format!("{:?}", s.mode).to_lowercase(),
+        mode: s.mode.as_str().to_string(),
         symbol: cfg.symbol.clone(),
         timeframe: cfg.timeframe.clone(),
         live_trading: s.mode == Mode::Live,
@@ -449,7 +474,7 @@ async fn state_handler(State(s): State<AppState>, headers: HeaderMap) -> Respons
         state_status: view.state_status,
         state_message: view.state_message,
         risk_state: view.risk_state,
-        db_connected: false,
+        db_connected,
     })
     .into_response()
 }
@@ -562,6 +587,18 @@ async fn kill_handler(State(s): State<AppState>, req: Request) -> Response {
         .await
         .unwrap_or(Err(KillError::Io));
 
+    drop(_guard);
+
+    if result.is_ok()
+        && let Some(pool) = s.db.clone()
+    {
+        db_api::spawn_kill_audit(
+            pool,
+            session.username.clone(),
+            OffsetDateTime::now_utc().unix_timestamp(),
+        );
+    }
+
     match result {
         Ok(updated) => Json(KillResponse {
             ok: true,
@@ -633,4 +670,20 @@ fn is_json_content_type(headers: &HeaderMap) -> bool {
 
 fn api_error(status: StatusCode, error: &'static str) -> Response {
     (status, Json(ErrorBody { error })).into_response()
+}
+
+#[cfg(test)]
+mod within_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn within_treats_timeout_as_failure() {
+        assert!(within(Duration::from_millis(200), async { true }).await);
+        assert!(!within(Duration::from_millis(200), async { false }).await);
+        let slow = async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            true
+        };
+        assert!(!within(Duration::from_millis(20), slow).await);
+    }
 }

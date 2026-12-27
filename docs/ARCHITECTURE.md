@@ -25,10 +25,10 @@ bot-web (axum 0.8.9 REST + UI statis HTML/JS;     research/ (Python: Polars, Lig
 
 | Lapisan | Pilihan | Alasan | Alternatif |
 | --- | --- | --- | --- |
-| Engine + koneksi Bybit | NautilusTrader 0.71.0 (`nautilus-bybit`, `nautilus-live`) | Adapter Bybit berstatus stabil, mode Mainnet/Demo/Testnet, kode sama untuk backtest dan live | Klien sendiri (`reqwest` + `tokio-tungstenite`), `rs_bybit` |
+| Engine + koneksi Bybit | NautilusTrader 0.71.0 (`nautilus-bybit`, `nautilus-live`) | Adapter Bybit berstatus stabil, mode Live (mainnet)/Demo, kode sama untuk backtest dan live | Klien sendiri (`reqwest` + `tokio-tungstenite`), `rs_bybit` |
 | Risiko | `bot_core::risk` | Aturan risiko terpisah dari strategi, diuji unit | Modul risiko bawaan NautilusTrader sebagai lapisan kedua |
 | Data riset | Parquet + Polars/DuckDB | Cepat, satu format untuk Rust dan Python | QuestDB |
-| Data operasional | PostgreSQL + sqlx 0.9 | Andal, mudah dicadangkan | SQLite untuk awal |
+| Data operasional | PostgreSQL + sqlx 0.8.6 | Andal, mudah dicadangkan | SQLite untuk awal |
 | ML | Latih di Python, jalankan ONNX di Rust (`ort`) | Ekosistem ML Python jauh lebih lengkap | linfa, burn, candle |
 | AI agent | Rig 0.47.2 + Claude, alat lewat MCP (`rmcp`) bila perlu | Pustaka agen Rust paling banyak dipakai, mendukung Anthropic | Panggil API model langsung |
 | Web | axum 0.8.9 + UI statis HTML/CSS/JS offline-safe (hook adapter TradingView Lightweight Charts lokal); target Leptos 0.8 | Backend & proteksi keamanan di Rust; kompilasi Leptos WASM belum dijalankan karena toolchain belum terpasang | React/SvelteKit + TypeScript |
@@ -61,19 +61,53 @@ bawaan, dan nilai tak masuk akal ditolak saat konfigurasi dimuat.
 | `max_data_age_intervals` | 2 | Bar lebih tua dari ini (x interval) tidak boleh dipakai masuk; minimal 1 |
 | `initial_balance` | 10000.0 | Modal awal backtest (USDT); harus > 0 |
 | `data_path` | `data/BTCUSDT_1h.csv` | CSV dari `research/fetch_klines.py` (kolom `ts,open,high,low,close,volume`, ts dalam ms) |
-| `state_path` | `state/risk_state.toml` | Modal awal dan status kill switch RiskGuard (demo/testnet/live), bertahan saat restart. Ditulis atomik (file sementara unik mode `0600`, cek ulang non-symlink, `sync_all`, rename, fsync direktori induk) dengan batas ukuran `1 MiB` dan penolakan symlink/FIFO (`O_NOFOLLOW \| O_NONBLOCK`). Akses tulis bersama `bot-web` diserialkan dengan kunci lintas proses `lock_state_file_with_timeout` pada `.{nama}.lock` (timeout bawaan 5 dtk, polling 25 ms, `try_lock`, `LockError::Busy`). File rusak atau tidak bisa ditulis = trading berhenti. Hapus hanya untuk sengaja mereset batas risiko. |
-| `bot_capital` | *(kosong)* | Opsional (demo/testnet/live); modal bot dalam USDT agar dana pribadi di akun yang sama tidak membesar-besarkan batas risiko (`> 0` dan berhingga). Jika diisi, ekuitas yang masuk ke `RiskGuard` dibatasi ke `min(ekuitas_akun, bot_capital + (ekuitas_akun - ekuitas_bar_pertama))` (minimal 0), dan semua entry ditolak jika ekuitas awal akun < `bot_capital`. `bot_capital_matches` memaksa kecocokan eksak antara nilai tersimpan dan konfigurasi: state lama tanpa `bot_capital` (saat konfigurasi `Some`), perubahan nilai, penghapusan `bot_capital`, maupun state yang hanya memiliki salah satu dari `bot_capital`/`account_baseline` (atau `account_baseline <= 0`/non-finite) ditolak fail-closed agar drawdown historis tidak ter-reset. Tidak dipakai backtest. |
+| `state_path` | `state/risk_state.toml` | Modal awal dan status kill switch RiskGuard (demo/live), bertahan saat restart. Ditulis atomik (file sementara unik mode `0600`, cek ulang non-symlink, `sync_all`, rename, fsync direktori induk) dengan batas ukuran `1 MiB` dan penolakan symlink/FIFO (`O_NOFOLLOW \| O_NONBLOCK`). Akses tulis bersama `bot-web` diserialkan dengan kunci lintas proses `lock_state_file_with_timeout` pada `.{nama}.lock` (timeout bawaan 5 dtk, polling 25 ms, `try_lock`, `LockError::Busy`). File rusak atau tidak bisa ditulis = trading berhenti. Hapus hanya untuk sengaja mereset batas risiko. |
+| `bot_capital` | *(kosong)* | Opsional (demo/live); modal bot dalam USDT agar dana pribadi di akun yang sama tidak membesar-besarkan batas risiko (`> 0` dan berhingga). Jika diisi, ekuitas yang masuk ke `RiskGuard` dibatasi ke `min(ekuitas_akun, bot_capital + (ekuitas_akun - ekuitas_bar_pertama))` (minimal 0), dan semua entry ditolak jika ekuitas awal akun < `bot_capital`. `bot_capital_matches` memaksa kecocokan eksak antara nilai tersimpan dan konfigurasi: state lama tanpa `bot_capital` (saat konfigurasi `Some`), perubahan nilai, penghapusan `bot_capital`, maupun state yang hanya memiliki salah satu dari `bot_capital`/`account_baseline` (atau `account_baseline <= 0`/non-finite) ditolak fail-closed agar drawdown historis tidak ter-reset. Tidak dipakai backtest. |
 
 > **Perilaku `Action::Flatten`:** saat `state_write_blocked` aktif, file state gagal dimuat/korup, `bot_capital_matches` gagal, atau kill switch aktif (`killed = true` di disk/`RiskGuard` maupun kill manual), `EmaRiskLogic` mengembalikan `Action::Flatten` bila masih ada posisi terbuka (`Action::Hold` bila datar). `EmaRiskStrategy::flatten()` menghapus `pending_stop`, membatalkan seluruh order (`cancel_all_orders`), dan menutup seluruh posisi (`close_all_positions`). Selama `check_saved_state()` atau `persist()` gagal karena disk, state di disk tidak ditimpa dan `killed` bersifat monotonik.
 
 > **Rekomendasi subaccount:** `bot_capital` adalah pengaman tambahan untuk akun bersama, tetapi deposit/penarikan dana pribadi tetap terbaca sebagai PnL bot karena PnL dihitung dari selisih ekuitas akun. Ekuitas akun pada bar pertama ikut disimpan di `state_path`, jadi restart tidak mereset drawdown. Untuk isolasi penuh, tetap disarankan memakai **subaccount Bybit khusus bot**.
 
+## Database (`bot-db`)
+
+Crate kecil `crates/bot-db` (sqlx 0.8.6: `runtime-tokio`, `postgres`, `migrate`, `macros`; tanpa TLS,
+`time`, atau `json`) dipakai bersama oleh `bot-web` dan `bot-agent`. Semua query runtime
+`sqlx::query*` dengan `.bind()` (tanpa makro `query!`, jadi build tidak butuh DB). Pool malas
+(`connect_lazy`, maks 5 koneksi, timeout 3 dtk) dari env `DATABASE_URL`; URL tidak pernah di-log.
+Tabel: `orders`, `positions`, `audit_log`, `risk_state_snapshots`, `agent_trials`
+(`migrations/20261227120000_init.sql`, satu-satunya migrasi yang berlaku; mode hanya `demo`, `live`, dan
+`backtest`). `orders`/`positions` belum punya penulis dari engine.
+
+**Salinan state risiko** dilakukan oleh `bot-web` (`bot_db::spawn_risk_state_sync`), bukan engine:
+callback strategi Nautilus bersifat sinkron, dan I/O DB async di jalur `RiskGuard`/kill switch berisiko
+memblokir atau melemahkannya. Tugas latar hanya membaca file state (`RiskState::load`, tanpa menulis),
+mencatat snapshot saat nilainya berubah, dan hanya me-log error bila DB gagal; file state tetap sumber
+utama. Kelemahan: snapshot hanya tercatat selama `bot-web` berjalan, dengan jeda hingga satu interval.
+
+**Risiko:** koneksi ke PostgreSQL lokal tanpa TLS; hanya boleh ke `127.0.0.1`. Pakai TLS bila DB dipindah
+ke host lain.
+
+**Batasan angka:** kolom harga, qty, dan PnL bertipe `DOUBLE PRECISION` (sejalan dengan `f64` di
+`bot-core`), jadi bisa ada selisih pembulatan kecil. Angka di DB hanya untuk tampilan dan audit; pembukuan
+resmi tetap dari Bybit. Bila engine kelak memakai DB untuk pembukuan, ganti ke `NUMERIC` lewat migrasi baru.
+
+**Migrasi** (dijalankan pemilik): `docker compose up -d postgres`, lalu dengan `DATABASE_URL` dari
+lingkungan: `sqlx migrate run --source migrations`
+(`cargo install sqlx-cli --no-default-features --features postgres,rustls`). `bot-web`/`bot-agent`
+tidak menjalankan migrasi sendiri.
+
+**Risiko yang diterima:**
+- `bot-agent` hanya butuh `ANTHROPIC_API_KEY` dan `DATABASE_URL`, tetapi prosesnya mewarisi env shell.
+  Jalankan dengan `env -i` (hanya dua variabel itu) atau `unset` semua `BYBIT_*` lebih dulu.
+- Audit kill switch bersifat best-effort: kegagalan menulis audit dicatat lewat `tracing::error!` dan tidak
+  membatalkan kill switch; file state selalu ditulis lebih dulu.
+
 ## Dashboard web (`bot-web`)
 
 Backend axum (`crates/bot-web/src/lib.rs`, `auth.rs`, `state_file.rs`) saat ini menyajikan HTML/CSS/JS
 statis tertanam (`crates/bot-web/static/*`) dengan hook adapter offline-safe untuk bundel lokal
-TradingView Lightweight Charts (tanpa CDN). Target kompilasi Leptos WASM dan integrasi PostgreSQL
-(`db_connected: false`) belum aktif.
+TradingView Lightweight Charts (tanpa CDN). Target kompilasi Leptos WASM belum aktif. Integrasi PostgreSQL sudah aktif: `db_connected` nyata, dan
+`/api/positions`, `/api/pnl`, `/api/trades`, `/api/audit` membaca DB (503 bila tidak tersedia).
 
 ### Pengaman keamanan
 
@@ -111,7 +145,7 @@ TradingView Lightweight Charts (tanpa CDN). Target kompilasi Leptos WASM dan int
 | `POST /api/login` | Publik | Wajib `Content-Type: application/json` (`415`), JSON valid (`400`); `200` + `Set-Cookie` + `csrf_token`; `401` kredensial salah; `429` + `Retry-After` rate limit; `500` gagal membuat sesi |
 | `GET /` | Sesi | `303 See Other` redirect ke `/login` saat belum login; `200` dashboard HTML saat sudah login |
 | `GET /api/status` | Sesi | `200` `{mode, symbol, timeframe, live_trading}`; `401` tanpa sesi valid |
-| `GET /api/state` | Sesi | `200` info sesi/CSRF, konfigurasi risiko & strategi, status/isi `risk_state`, `db_connected: false`; `401` tanpa sesi valid |
+| `GET /api/state` | Sesi | `200` info sesi/CSRF, konfigurasi risiko & strategi, status/isi `risk_state`, `db_connected` (ping DB maks 500 dtk; gagal atau timeout = `false`); `401` tanpa sesi valid |
 | `POST /api/kill` | Sesi + CSRF | Wajib `Content-Type: application/json` (`415`), `x-csrf-token` valid (`403`), `{"confirm":true}` (`400`). Set `killed = true` atomik via `lock_state_file_with_timeout` (5 dtk). Error: `401` belum login, `409` state belum ada (`Missing`), `422` non-reguler/symlink/korup (`Unsafe`/`Corrupt`), `503` kunci sibuk (`Busy`), `500` error I/O (`Io`) |
 | `POST /api/logout` | Sesi + CSRF | Wajib `Content-Type: application/json` (`415`), `x-csrf-token` valid (`403`), `401` tanpa sesi valid; `200` menghapus sesi dan cookie (`Max-Age=0`) |
 

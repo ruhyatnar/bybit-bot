@@ -20,13 +20,24 @@ Prompt untuk memulai tiap fase di Claude Code ada di `docs/PROMPTS.md`.
   legacy/invalid. Smoke test browser `bot-web` lulus di `375×812` dan `1440×900` (terisolasi di `/tmp`).
 - **Fase 2:** persistensi state risiko ke file (dengan kunci lintas proses `lock_state_file_with_timeout`)
   dan backend `bot-web` + UI statis HTML/CSS/JS (autentikasi sesi, CSRF, CSP, rate limit login,
-  `with_loopback_host_check`, kill switch atomik dua langkah) sudah diimplementasikan. DB PostgreSQL/sqlx,
-  frontend Leptos WASM, data histori grafik/posisi/log trade, Telegram, dan metrik Prometheus/Grafana
-  belum dimulai; migrasi dan Docker menunggu persetujuan pemilik.
+  `with_loopback_host_check`, kill switch atomik dua langkah) sudah diimplementasikan. Skema migrasi sqlx
+  (`migrations/`) dan crate `crates/bot-db` (sqlx 0.8.6, query runtime) sudah dibuat dan lulus tes tanpa DB.
+  `docker compose up`, migrasi sqlx (`init`), dan tes DB nyata (`--ignored`) sudah
+  dijalankan pada DB `bot` dan `bot_test`, dan lulus. Endpoint DB `bot-web`, sinkron state risiko, dan
+  pencatatan percobaan `bot-agent` (termasuk yang ditolak) sudah diuji pada `bot_test`. Tabel `orders`/`positions` belum punya penulis dari engine,
+  jadi halaman posisi/PnL/log trade kosong sampai fase berikutnya. Frontend Leptos WASM, grafik histori,
+  Telegram, dan metrik Prometheus/Grafana belum dimulai.
+- **Keputusan pemilik (27 Des 2026):** mode hanya `demo` dan `live` (mainnet); pembersihan seluruh
+  referensi dari kode, config, skrip, dan dokumentasi dikerjakan, begitu pula tinjauan keamanan ulang.
+  Migrasi yang berlaku: hanya `20261227120000_init` (menunggu verifikasi `ls migrations/` setelah worker kode
+  menghapus migrasi tambahan; saat ditulis berkas itu masih ada).
+- **Keputusan pemilik (27 Des 2026):** strategi EMA 20/50 langsung dipakai untuk demo Fase 2 walau backtest
+  2 tahun rugi (`-10,03%`). Evaluasi performanya selama demo; ingat bahwa baseline ini belum terbukti
+  profitabel dan kill switch/`RiskGuard` tetap berlaku.
 - **Fase 3:** `research/train_example.py` sudah memuat fitur `v2`, walk-forward ber-embargo, Optuna
   terbatas, holdout 20% terkunci default (`--eval-holdout`), serta `threshold=auto` yang dapat abstain
-  (melewati ekspor ONNX namun tetap menulis `.meta.json`). Fitur Rust/Parquet, runtime ONNX (`ort`), dan
-  integrasi `bot-agent` belum dimulai.
+  (melewati ekspor ONNX namun tetap menulis `.meta.json`). `bot-agent` sudah memakai backtest
+  NautilusTrader dan mencatat percobaan ke `agent_trials`. Fitur Rust/Parquet dan runtime ONNX (`ort`) belum dimulai.
 - **Fase 0:** **selesai** (27 Des 2026) — dependensi, tes kerangka, `config/bot.toml` (`mode = "demo"`),
   `.env` (`chmod 600`), `chrony` sinkron (`~5 ms` dari NTP; selisih aktual ke Bybit `-191 ms`), KYC Bybit
   global, serta kunci API **demo** HMAC terverifikasi REST (`query-api`, `wallet-balance`, `order/realtime`)
@@ -78,25 +89,36 @@ Tujuan: strategi EMA cross milik sendiri di NautilusTrader yang memanggil `RiskG
 
 ## Fase 2 — Demo trading, dashboard, dan pemantauan
 
-- [ ] `docker compose up -d` (PostgreSQL + Grafana) dan migrasi sqlx untuk tabel order, posisi, audit.
+- [x] Migrasi sqlx dibuat: `migrations/20261227120000_init.sql` (orders, positions, audit_log,
+      risk_state_snapshots, agent_trials) dan crate akses DB `crates/bot-db`.
+- [x] `docker compose up -d` PostgreSQL lalu `sqlx migrate run --source migrations`: migrasi init
+      terpasang di DB `bot` dan DB uji terpisah `bot_test` (tes `--ignored` memakai `bot_test` lewat
+      `DATABASE_URL`). Grafana dipin ke `12.4.0` (tag terverifikasi lewat manifest), belum dijalankan.
 - [x] Status kill switch dan modal awal `RiskGuard` bertahan saat restart (file `state_path`, ditulis
       atomik mode `0600`, `O_NOFOLLOW | O_NONBLOCK`, batas `1 MiB`, kunci lintas proses
       `lock_state_file_with_timeout` 5 dtk).
-- [ ] Salin state risiko (`start_equity`, `killed`) ke DB untuk audit dan dashboard; file tetap sumber
-      utama engine (menunggu persetujuan pemilik — direktori migrasi sqlx belum dibuat dan
-      database/Docker tidak dijalankan tanpa izin eksplisit).
+- [x] Salin state risiko (`start_equity`, `killed`, dst.) ke DB untuk audit dan dashboard; file tetap
+      sumber utama engine. Tugas latar `bot_db::spawn_risk_state_sync` di `bot-web` diuji pada DB nyata
+      `bot_test` lewat `sinkron_state_risiko_hanya_mencatat_perubahan`: snapshot pertama tercatat, state
+      yang sama tidak menambah baris, perubahan `killed` menambah baris, dan restart tidak menggandakan.
 - [x] `bot-web` (backend axum 0.8.9 + UI statis HTML/CSS/JS offline-safe): login fail-closed
       (`WEB_USERNAME`/`WEB_PASSWORD`), sesi in-memory TTL 12 jam, CSRF per sesi, CSP ketat, rate limiter
       login, cookie `Secure` (`WEB_COOKIE_SECURE=true` wajib untuk bind non-loopback; disarankan di
       belakang terminator TLS), `with_loopback_host_check` anti DNS rebinding, `/api/health` publik,
       `/` redirect `303` ke `/login`, `/api/status`, `/api/state`, `/api/logout`, dan `/api/kill`
       dengan konfirmasi eksplisit serta respons `503` saat state lock sibuk.
-- [ ] Halaman posisi, PnL, dan log trade di `bot-web` (menunggu integrasi PostgreSQL/sqlx;
-      `db_connected` saat ini masih `false`).
+- [x] Endpoint posisi, PnL, dan log trade di `bot-web` dari PostgreSQL, `db_connected` nyata, 503 bila DB
+      tidak tersedia. Terbukti: tes tanpa DB (503) dan `db_endpoints_return_items_with_real_db` pada
+      `bot_test`. Catatan: engine belum menulis `orders`/`positions`, jadi data riil masih kosong.
+      Keputusan PnL (27 Des 2026): `pnl_summary(pool, mode)` hanya menjumlahkan posisi pada mode aktif
+      bot-web (`demo` saat ini; bind parameter), sehingga baris `backtest`/`live` tidak tercampur.
+      Mode bot hanya `demo` dan `live`; CHECK skema hanya mengizinkan `demo`, `live`, `backtest`.
 - [ ] Frontend Leptos (`cargo-leptos` WASM) dengan grafik TradingView Lightweight Charts yang memuat
       histori dari PostgreSQL (saat ini baru tersedia adapter offline-safe lokal tanpa CDN).
 - [ ] Notifikasi Telegram (teloxide): heartbeat tiap jam, setiap order, error, kill switch.
-- [ ] Metrik Prometheus dari engine; satu dashboard Grafana.
+- [ ] Metrik Prometheus dari engine; satu dashboard Grafana. Grafana terverifikasi (27 Des 2026): image dipin
+      `12.4.0`, `/api/health` menjawab `database: ok`, login admin (password dari env
+      `GRAFANA_ADMIN_PASSWORD`) menghasilkan HTTP 200. Metrik Prometheus dan dashboard Grafana belum dibuat.
 - Syarat lulus: bot jalan 4 minggu di demo tanpa campur tangan; tidak ada order ganda/yatim; semua stop
   jalan; pulih sendiri setelah restart dan putus koneksi; hasil tidak jauh dari backtest periode sama.
 
@@ -109,8 +131,11 @@ Tujuan: strategi EMA cross milik sendiri di NautilusTrader yang memanggil `RiskG
       (`--eval-holdout` untuk membuka), dan `threshold=auto` yang dapat abstain sehingga melewati ekspor
       ONNX sambil tetap menulis `<out>.meta.json`.
 - [ ] Model diekspor ke ONNX dan dijalankan di Rust dengan `ort`; tes bahwa prediksi Rust = Python.
-- [ ] `bot-agent` memakai alat backtest NautilusTrader (bukan backtest sederhana) dan mencatat setiap
-      percobaan ke PostgreSQL. Opsional: alat diekspos sebagai server MCP dengan `rmcp`.
+- [x] `bot-agent` memakai alat backtest NautilusTrader (bukan backtest sederhana) dan mencatat setiap
+      percobaan, termasuk yang ditolak, ke tabel `agent_trials` (terbukti pada `bot_test` lewat tes
+      `records_trial_in_db`; agen LLM tidak dijalankan; `bot-agent` keluar dari
+      `default-members` karena bergantung pada `bot-engine`). Opsional: alat diekspos sebagai server MCP
+      dengan `rmcp`.
 - Syarat lulus: setiap strategi temuan kembali ke Fase 1 dan 2 (backtest + 4 minggu demo) sebelum boleh live.
 
 ## Fase 4 — Live kecil (keputusan pemilik)

@@ -208,7 +208,7 @@
         <div class="panel-head">
           <div>
             <h2 id="ledger-heading" class="panel-title">Posisi &amp; Log Trade</h2>
-            <p class="panel-subtitle">Data eksekusi akan terisi setelah PostgreSQL terhubung.</p>
+            <p id="ledger-subtitle" class="panel-subtitle">Data dibaca langsung dari PostgreSQL (hanya baca).</p>
           </div>
           <div class="tablist" role="tablist" aria-label="Tabel aktivitas">
             <button
@@ -248,11 +248,10 @@
                   <th scope="col">Status</th>
                 </tr>
               </thead>
-              <tbody>
+              <tbody id="positions-body">
                 <tr>
                   <td colspan="6" class="empty-cell">
-                    <span class="empty-title">Belum ada sumber data posisi terbuka</span>
-                    Menunggu PostgreSQL/Docker dan migrasi sqlx Fase 2. Langkah berikut: jalankan basis data dan hubungkan writer pada bot-engine.
+                    <span class="empty-title">Memuat posisi...</span>
                   </td>
                 </tr>
               </tbody>
@@ -268,17 +267,16 @@
                   <th scope="col">Waktu (UTC)</th>
                   <th scope="col">Simbol</th>
                   <th scope="col">Sisi</th>
+                  <th scope="col">Tipe</th>
                   <th scope="col" class="num">Harga</th>
                   <th scope="col" class="num">Jumlah</th>
-                  <th scope="col" class="num">Biaya</th>
-                  <th scope="col">Hasil</th>
+                  <th scope="col">Status</th>
                 </tr>
               </thead>
-              <tbody>
+              <tbody id="trades-body">
                 <tr>
                   <td colspan="7" class="empty-cell">
-                    <span class="empty-title">Belum ada log trade tersimpan</span>
-                    Menunggu PostgreSQL/Docker dan migrasi sqlx Fase 2. Log eksekusi tidak direkayasa di frontend.
+                    <span class="empty-title">Memuat log trade...</span>
                   </td>
                 </tr>
               </tbody>
@@ -295,10 +293,33 @@
           </div>
         </div>
 
-        <div class="empty-block">
-          <p class="empty-block-title">Riwayat PnL belum tersedia</p>
-          <p class="empty-block-desc">Menunggu PostgreSQL/Docker dan migrasi sqlx Fase 2. Tidak ada angka profit, win rate, atau drawdown sintetis yang ditampilkan.</p>
+        <div id="pnl-empty" class="empty-block">
+          <p id="pnl-empty-title" class="empty-block-title">Memuat ringkasan PnL...</p>
+          <p id="pnl-empty-desc" class="empty-block-desc">Tidak ada angka sintetis yang ditampilkan.</p>
         </div>
+
+        <dl id="pnl-list" class="kv-list" hidden>
+          <div class="kv-row">
+            <dt class="kv-key">PnL terealisasi</dt>
+            <dd id="pnl-realized" class="kv-val">-</dd>
+          </div>
+          <div class="kv-row">
+            <dt class="kv-key">Total biaya</dt>
+            <dd id="pnl-fees" class="kv-val">-</dd>
+          </div>
+          <div class="kv-row">
+            <dt class="kv-key">Posisi tertutup</dt>
+            <dd id="pnl-closed" class="kv-val">-</dd>
+          </div>
+          <div class="kv-row">
+            <dt class="kv-key">Posisi menang</dt>
+            <dd id="pnl-wins" class="kv-val">-</dd>
+          </div>
+          <div class="kv-row">
+            <dt class="kv-key">Posisi terbuka</dt>
+            <dd id="pnl-open" class="kv-val">-</dd>
+          </div>
+        </dl>
 
         <h3 class="integration-heading">Status Komponen</h3>
         <dl class="kv-list">

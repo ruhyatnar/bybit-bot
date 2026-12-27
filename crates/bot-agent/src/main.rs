@@ -1,63 +1,66 @@
-//! Agen riset strategi dengan Rig. Agen HANYA bisa menjalankan backtest di data lokal.
-//! Ia tidak punya akses ke kunci API Bybit, tidak bisa mengubah aturan risiko, dan
-//! tidak bisa menyalakan strategi. Setiap hasil harus Anda tinjau sendiri.
+//! Agen riset strategi dengan Rig. Agen HANYA bisa menjalankan backtest NautilusTrader
+//! (`bot_engine::backtest::run`) di data lokal. Ia tidak punya akses ke kunci API Bybit,
+//! tidak bisa mengubah aturan risiko, dan tidak bisa menyalakan strategi atau live.
+//! Setiap hasil harus Anda tinjau sendiri.
 //!
-//! Jalankan: ANTHROPIC_API_KEY=... cargo run -p bot-agent -- data/BTCUSDT_1h.csv
+//! Batas yang dipaksa di kode: hanya 80% data pertama yang dilihat (20% terakhir adalah
+//! holdout), maksimal 8 backtest per sesi, hanya ema_fast/ema_slow yang bisa diubah
+//! (0 < fast < slow <= 400), mode config dipaksa backtest. Setiap backtest yang berjalan
+//! dicatat ke PostgreSQL (tabel agent_trials) bila DATABASE_URL tersedia; bila tidak,
+//! percobaan tetap jalan dan hanya diberi catatan "tidak dicatat".
+//!
+//! Jalankan: ANTHROPIC_API_KEY=... cargo run -p bot-agent -- data/BTCUSDT_1h.csv [config/bot.example.toml]
 //! (pemakaian API model dikenakan biaya oleh penyedia model)
 
-use bot_core::{backtest, config::RiskConfig};
+mod lab;
+
+use bot_core::config::BotConfig;
+use lab::{Lab, MAX_TRIALS};
 use rig::prelude::*;
 use rig::providers::anthropic::{self, Anthropic};
 use rig::tool::ToolExecutionError;
 use std::sync::OnceLock;
 
-static CANDLES: OnceLock<Vec<backtest::Candle>> = OnceLock::new();
-const MAX_TRIALS_NOTE: &str = "Maksimal 8 kali run_backtest per sesi.";
-
-fn risk() -> RiskConfig {
-    RiskConfig {
-        risk_per_trade: 0.005,
-        max_daily_loss: 0.02,
-        max_total_drawdown: 0.10,
-        max_open_positions: 1,
-        fee_rate: 0.001,
-    }
-}
+static LAB: OnceLock<Lab> = OnceLock::new();
 
 /// Jalankan backtest EMA cross (fast < slow) pada data historis lokal, sudah termasuk biaya 0,1% per order.
 #[rig::rig_tool]
-fn run_backtest(fast: u32, slow: u32) -> Result<String, ToolExecutionError> {
-    let candles = CANDLES.get().map(|c| c.as_slice()).unwrap_or(&[]);
-    if fast == 0 || fast >= slow || slow > 400 {
-        return Ok("parameter ditolak: butuh 0 < fast < slow <= 400".into());
+async fn run_backtest(fast: u32, slow: u32) -> Result<String, ToolExecutionError> {
+    match LAB.get() {
+        Some(lab) => Ok(lab.run_trial(fast, slow).await),
+        None => Ok("data belum dimuat".into()),
     }
-    let r = backtest::run_ema_cross(candles, fast as usize, slow as usize, risk(), 1000.0);
-    Ok(format!(
-        "EMA {fast}/{slow}: return {:.2}%, max drawdown {:.2}%, trades {}, win rate {:.0}%",
-        r.return_pct,
-        r.max_drawdown_pct,
-        r.trades,
-        r.win_rate * 100.0
-    ))
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let path = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "data/BTCUSDT_1h.csv".into());
-    let text = std::fs::read_to_string(&path)?;
-    let candles = backtest::parse_csv(&text).map_err(anyhow::Error::msg)?;
-    // Simpan 20% data terakhir sebagai data uji akhir yang tidak dilihat agen.
-    let cut = candles.len() * 8 / 10;
-    CANDLES.set(candles[..cut].to_vec()).ok();
+    let mut args = std::env::args().skip(1);
+    let path = args.next().unwrap_or_else(|| "data/BTCUSDT_1h.csv".into());
+    let config_path = args
+        .next()
+        .unwrap_or_else(|| "config/bot.example.toml".into());
+    let cfg = BotConfig::from_file(&config_path)?;
+    let all_bars = lab::load_bars(&cfg, &path)?;
+    anyhow::ensure!(all_bars.len() >= 10, "data terlalu sedikit: {path}");
+    let pool = bot_db::pool_from_env();
+    if pool.is_none() {
+        eprintln!("bot-agent: DATABASE_URL tidak tersedia, percobaan tidak akan dicatat");
+    }
+    let lab = Lab::new(cfg, &all_bars, path, pool);
+    eprintln!(
+        "bot-agent: agen melihat {} bar (holdout 20% disembunyikan)",
+        lab.bar_count()
+    );
+    LAB.set(lab).ok();
 
     let model = Anthropic::from_env()?.completion(anthropic::CLAUDE_SONNET_5_5);
     let agent = AgentBuilder::new(model)
         .preamble(format!(
-            "Kamu asisten riset strategi. Usulkan pasangan parameter EMA, uji dengan run_backtest, \
-             lalu laporkan dalam bahasa Indonesia: hasil setelah biaya, drawdown, jumlah trade, dan \
-             risiko overfitting. {MAX_TRIALS_NOTE} Jangan menyarankan live trading."
+            "Kamu asisten riset strategi. Usulkan pasangan parameter EMA, uji dengan run_backtest \
+             (backtest NautilusTrader, sudah termasuk biaya), lalu laporkan dalam bahasa Indonesia: \
+             hasil setelah biaya, drawdown, jumlah trade, dan risiko overfitting. Maksimal \
+             {MAX_TRIALS} kali run_backtest per sesi; percobaan berikutnya ditolak. Jangan \
+             menyarankan live trading."
         ))
         .tool(RunBacktest)
         .default_max_turns(10)

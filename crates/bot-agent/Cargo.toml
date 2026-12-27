@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 bot-core = { path = "../bot-core" }
+bot-db = { path = "../bot-db" }
+bot-engine = { path = "../bot-engine" }
 # Rig masih di bawah 1.0 dan API-nya sering berubah: kunci versi persis.
 rig = "=0.47.2"
 tokio.workspace = true

@@ -503,6 +503,10 @@ code {
 }
 
 /* Ruled key-value ledger */
+.kv-list[hidden] {
+  display: none;
+}
+
 .kv-list {
   margin: 0;
   display: grid;

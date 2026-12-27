@@ -1,6 +1,7 @@
 /target
 .env
 .env.local
+secrets/
 config/bot.toml
 data/*
 !data/.gitkeep

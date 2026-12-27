@@ -8,8 +8,18 @@ pub enum Mode {
     Backtest,
     #[default]
     Demo,
-    Testnet,
     Live,
+}
+
+impl Mode {
+    /// Nama mode seperti di config dan kolom `mode` DB; eksplisit agar tidak bergantung pada nama varian.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Mode::Backtest => "backtest",
+            Mode::Demo => "demo",
+            Mode::Live => "live",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -37,9 +47,9 @@ pub struct StrategyConfig {
     pub initial_balance: f64,
     /// CSV hasil `research/fetch_klines.py`.
     pub data_path: String,
-    /// File state RiskGuard (modal awal, kill switch) untuk demo/testnet/live. Tidak dipakai backtest.
+    /// File state RiskGuard (modal awal, kill switch) untuk demo/live. Tidak dipakai backtest.
     pub state_path: String,
-    /// Batas modal bot (USDT) untuk demo/testnet/live agar dana pribadi di akun sama tidak terhitung.
+    /// Batas modal bot (USDT) untuk demo/live agar dana pribadi di akun sama tidak terhitung.
     /// Kosong = pakai seluruh ekuitas akun (perilaku bawaan).
     #[serde(default)]
     pub bot_capital: Option<f64>,
@@ -173,6 +183,14 @@ mod tests {
     const EXAMPLE: &str = include_str!("../../../config/bot.example.toml");
 
     #[test]
+    fn mode_as_str_sama_dengan_nama_di_config() {
+        for m in [Mode::Backtest, Mode::Demo, Mode::Live] {
+            let s = EXAMPLE.replace("mode = \"demo\"", &format!("mode = \"{}\"", m.as_str()));
+            assert_eq!(BotConfig::from_toml_str(&s).unwrap().mode, m);
+        }
+    }
+
+    #[test]
     fn example_config_parses_and_defaults_to_demo() {
         let cfg = BotConfig::from_toml_str(EXAMPLE).unwrap();
         assert_eq!(cfg.mode, Mode::Demo);
@@ -192,6 +210,12 @@ mod tests {
             Err(ConfigError::LiveNotEnabled)
         ));
         assert_eq!(cfg.effective_mode(Some("true")).unwrap(), Mode::Live);
+    }
+
+    #[test]
+    fn mode_tidak_dikenal_ditolak() {
+        let s = EXAMPLE.replace("mode = \"demo\"", "mode = \"staging\"");
+        assert!(BotConfig::from_toml_str(&s).is_err());
     }
 
     #[test]

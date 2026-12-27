@@ -52,6 +52,17 @@
     killError: byId("kill-dialog-error"),
     killCancelBtn: byId("kill-cancel-btn"),
     killConfirmBtn: byId("kill-confirm-btn"),
+    positionsBody: byId("positions-body"),
+    tradesBody: byId("trades-body"),
+    pnlEmpty: byId("pnl-empty"),
+    pnlEmptyTitle: byId("pnl-empty-title"),
+    pnlEmptyDesc: byId("pnl-empty-desc"),
+    pnlList: byId("pnl-list"),
+    pnlRealized: byId("pnl-realized"),
+    pnlFees: byId("pnl-fees"),
+    pnlClosed: byId("pnl-closed"),
+    pnlWins: byId("pnl-wins"),
+    pnlOpen: byId("pnl-open"),
   };
 
   function setBanner(variant, message) {
@@ -106,6 +117,168 @@
     return iso.slice(0, 19).replace("T", " ") + " UTC";
   }
 
+  function formatNumber(value, digits) {
+    if (typeof value !== "number" || !Number.isFinite(value)) {
+      return "-";
+    }
+    return value.toFixed(digits);
+  }
+
+  function messageRow(tbody, cols, title, desc) {
+    const tr = document.createElement("tr");
+    const td = document.createElement("td");
+    td.colSpan = cols;
+    td.className = "empty-cell";
+    const strong = document.createElement("span");
+    strong.className = "empty-title";
+    strong.textContent = title;
+    td.appendChild(strong);
+    if (desc) {
+      td.appendChild(document.createTextNode(desc));
+    }
+    tr.appendChild(td);
+    tbody.replaceChildren(tr);
+  }
+
+  // cells: [teks, kelas opsional]; semua lewat textContent.
+  function renderRows(tbody, cols, rows, emptyTitle, emptyDesc) {
+    if (!tbody) {
+      return;
+    }
+    if (rows.length === 0) {
+      messageRow(tbody, cols, emptyTitle, emptyDesc);
+      return;
+    }
+    const trs = rows.map(function (cells) {
+      const tr = document.createElement("tr");
+      cells.forEach(function (cell) {
+        const td = document.createElement("td");
+        td.textContent = cell[0];
+        if (cell[1]) {
+          td.className = cell[1];
+        }
+        tr.appendChild(td);
+      });
+      return tr;
+    });
+    tbody.replaceChildren.apply(tbody, trs);
+  }
+
+  async function fetchDb(path) {
+    const response = await fetch(path, {
+      method: "GET",
+      credentials: "same-origin",
+      headers: { Accept: "application/json" },
+    });
+    if (response.status === 401) {
+      await response.text().catch(function () {});
+      window.location.assign("/login");
+      return { unauthorized: true };
+    }
+    if (response.status === 503) {
+      await response.text().catch(function () {});
+      return { unavailable: true };
+    }
+    if (!response.ok) {
+      await response.text().catch(function () {});
+      return { failed: response.status };
+    }
+    return { data: await response.json() };
+  }
+
+  function showDbProblem(result, tbody, cols, label) {
+    if (result.unavailable) {
+      messageRow(tbody, cols, "Database tidak tersedia", "Pastikan PostgreSQL berjalan dan DATABASE_URL benar.");
+    } else {
+      messageRow(tbody, cols, "Gagal memuat " + label, "HTTP " + result.failed);
+    }
+  }
+
+  async function loadPositions() {
+    const r = await fetchDb("/api/positions?open=true&limit=100");
+    if (r.unauthorized) {
+      return;
+    }
+    if (!r.data) {
+      showDbProblem(r, els.positionsBody, 6, "posisi");
+      return;
+    }
+    renderRows(
+      els.positionsBody,
+      6,
+      r.data.items.map(function (p) {
+        return [
+          [p.symbol],
+          [p.side],
+          [formatNumber(p.qty, 6), "num"],
+          [formatNumber(p.entry_price, 2), "num"],
+          [p.stop_price === null ? "-" : formatNumber(p.stop_price, 2), "num"],
+          [p.closed_at === null ? "Terbuka" : "Tertutup"],
+        ];
+      }),
+      "Tidak ada posisi terbuka",
+      "Belum ada posisi terbuka di database."
+    );
+  }
+
+  async function loadTrades() {
+    const r = await fetchDb("/api/trades?limit=100");
+    if (r.unauthorized) {
+      return;
+    }
+    if (!r.data) {
+      showDbProblem(r, els.tradesBody, 7, "log trade");
+      return;
+    }
+    renderRows(
+      els.tradesBody,
+      7,
+      r.data.items.map(function (o) {
+        return [
+          [formatUnixUtc(o.created_at)],
+          [o.symbol],
+          [o.side],
+          [o.order_type],
+          [o.price === null ? "-" : formatNumber(o.price, 2), "num"],
+          [formatNumber(o.qty, 6), "num"],
+          [o.status],
+        ];
+      }),
+      "Belum ada log trade tersimpan",
+      "Log eksekusi tidak direkayasa di frontend."
+    );
+  }
+
+  async function loadPnl() {
+    const r = await fetchDb("/api/pnl");
+    if (r.unauthorized) {
+      return;
+    }
+    if (!r.data) {
+      els.pnlList.hidden = true;
+      els.pnlEmpty.hidden = false;
+      els.pnlEmptyTitle.textContent = r.unavailable
+        ? "Database tidak tersedia"
+        : "Gagal memuat PnL (HTTP " + r.failed + ")";
+      els.pnlEmptyDesc.textContent = "Tidak ada angka sintetis yang ditampilkan.";
+      return;
+    }
+    const p = r.data;
+    els.pnlRealized.textContent = formatUsdt(p.realized_pnl);
+    els.pnlFees.textContent = formatUsdt(p.fees);
+    els.pnlClosed.textContent = String(p.closed_positions);
+    els.pnlWins.textContent = String(p.wins);
+    els.pnlOpen.textContent = String(p.open_positions);
+    els.pnlEmpty.hidden = true;
+    els.pnlList.hidden = false;
+  }
+
+  function loadDbViews() {
+    return Promise.all([loadPositions(), loadTrades(), loadPnl()]).catch(function () {
+      // Kegagalan jaringan pada panel DB tidak boleh mengganggu panel risiko.
+    });
+  }
+
   function renderState(data) {
     state.csrfToken = typeof data.csrf_token === "string" ? data.csrf_token : "";
 
@@ -139,6 +312,7 @@
     }
 
     els.intDb.textContent = data.db_connected ? "Terhubung" : "Belum terhubung";
+    loadDbViews();
 
     if (data.state_available && data.risk_state) {
       const rs = data.risk_state;

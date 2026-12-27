@@ -5,7 +5,6 @@
 //! Kunci API dibaca adapter dari lingkungan:
 //! - demo:    BYBIT_DEMO_API_KEY, BYBIT_DEMO_API_SECRET
 //! - live:    BYBIT_API_KEY, BYBIT_API_SECRET
-//! - testnet: BYBIT_TESTNET_API_KEY, BYBIT_TESTNET_API_SECRET
 //!
 //! Jalankan: cargo run -p bot-engine -- config/bot.toml
 //! Backtest: set mode = "backtest" di config; data dari [strategy].data_path.
@@ -32,7 +31,6 @@ use nautilus_model::{
 fn bybit_environment(mode: Mode) -> anyhow::Result<BybitEnvironment> {
     match mode {
         Mode::Demo => Ok(BybitEnvironment::Demo),
-        Mode::Testnet => Ok(BybitEnvironment::Testnet),
         Mode::Live => Ok(BybitEnvironment::Mainnet),
         Mode::Backtest => {
             anyhow::bail!("mode backtest tidak memakai engine live; pakai backtest NautilusTrader")
@@ -123,10 +121,6 @@ mod tests {
         assert!(matches!(
             bybit_environment(Mode::Demo).unwrap(),
             BybitEnvironment::Demo
-        ));
-        assert!(matches!(
-            bybit_environment(Mode::Testnet).unwrap(),
-            BybitEnvironment::Testnet
         ));
         assert!(bybit_environment(Mode::Backtest).is_err());
     }
