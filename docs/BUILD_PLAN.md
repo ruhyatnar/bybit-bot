@@ -25,19 +25,22 @@ Prompt untuk memulai tiap fase di Claude Code ada di `docs/PROMPTS.md`.
   `docker compose up`, migrasi sqlx (`init`), dan tes DB nyata (`--ignored`) sudah
   dijalankan pada DB `bot` dan `bot_test`, dan lulus. Endpoint DB `bot-web`, sinkron state risiko, dan
   pencatatan percobaan `bot-agent` (termasuk yang ditolak) sudah diuji pada `bot_test`. Tabel `orders`/`positions` belum punya penulis dari engine,
-  jadi halaman posisi/PnL/log trade kosong sampai fase berikutnya. Frontend Leptos WASM, grafik histori,
-  Telegram, dan metrik Prometheus/Grafana belum dimulai.
+  jadi halaman posisi/PnL/log trade kosong sampai fase berikutnya. Notifikasi Telegram (`bot-notify`),
+  metrik Prometheus engine, dan dashboard Grafana sudah dibuat (commit `cc19f8f`), tetapi belum
+  diverifikasi dengan engine berjalan atau bot Telegram nyata. Frontend Leptos WASM dan grafik histori
+  belum dimulai.
 - **Keputusan pemilik (27 Des 2026):** mode hanya `demo` dan `live` (mainnet); pembersihan seluruh
   referensi dari kode, config, skrip, dan dokumentasi dikerjakan, begitu pula tinjauan keamanan ulang.
-  Migrasi yang berlaku: hanya `20261227120000_init` (menunggu verifikasi `ls migrations/` setelah worker kode
-  menghapus migrasi tambahan; saat ditulis berkas itu masih ada).
+  Migrasi yang berlaku: hanya `20261227120000_init` (terverifikasi di `migrations/` dan `sqlx migrate info`
+  pada DB `bot` dan `bot_test`).
 - **Keputusan pemilik (27 Des 2026):** strategi EMA 20/50 langsung dipakai untuk demo Fase 2 walau backtest
   2 tahun rugi (`-10,03%`). Evaluasi performanya selama demo; ingat bahwa baseline ini belum terbukti
   profitabel dan kill switch/`RiskGuard` tetap berlaku.
 - **Fase 3:** `research/train_example.py` sudah memuat fitur `v2`, walk-forward ber-embargo, Optuna
   terbatas, holdout 20% terkunci default (`--eval-holdout`), serta `threshold=auto` yang dapat abstain
   (melewati ekspor ONNX namun tetap menulis `.meta.json`). `bot-agent` sudah memakai backtest
-  NautilusTrader dan mencatat percobaan ke `agent_trials`. Fitur Rust/Parquet dan runtime ONNX (`ort`) belum dimulai.
+  NautilusTrader dan mencatat percobaan ke `agent_trials`. Fitur `v2` di Rust (`bot_core::features`) sudah ada tanpa tes
+  paritas; penulis Parquet dan runtime ONNX (`ort`) belum dimulai.
 - **Fase 0:** **selesai** (27 Des 2026) — dependensi, tes kerangka, `config/bot.toml` (`mode = "demo"`),
   `.env` (`chmod 600`), `chrony` sinkron (`~5 ms` dari NTP; selisih aktual ke Bybit `-191 ms`), KYC Bybit
   global, serta kunci API **demo** HMAC terverifikasi REST (`query-api`, `wallet-balance`, `order/realtime`)
@@ -115,16 +118,22 @@ Tujuan: strategi EMA cross milik sendiri di NautilusTrader yang memanggil `RiskG
       Mode bot hanya `demo` dan `live`; CHECK skema hanya mengizinkan `demo`, `live`, `backtest`.
 - [ ] Frontend Leptos (`cargo-leptos` WASM) dengan grafik TradingView Lightweight Charts yang memuat
       histori dari PostgreSQL (saat ini baru tersedia adapter offline-safe lokal tanpa CDN).
-- [ ] Notifikasi Telegram (teloxide): heartbeat tiap jam, setiap order, error, kill switch.
-- [ ] Metrik Prometheus dari engine; satu dashboard Grafana. Grafana terverifikasi (27 Des 2026): image dipin
-      `12.4.0`, `/api/health` menjawab `database: ok`, login admin (password dari env
-      `GRAFANA_ADMIN_PASSWORD`) menghasilkan HTTP 200. Metrik Prometheus dan dashboard Grafana belum dibuat.
+- [ ] Notifikasi Telegram (teloxide): heartbeat tiap jam, setiap order, error, kill switch. Kode selesai
+      (`crates/bot-notify`, teloxide `=0.17.0`, antrean non-blocking, mati aman bila env kosong; dipakai
+      engine). Tes unit memakai sink palsu. Belum diuji dengan bot Telegram nyata, dan kill switch dari
+      `bot-web` belum mengirim notifikasi.
+- [ ] Metrik Prometheus dari engine; satu dashboard Grafana. Kode dan infrastruktur selesai: `/metrics` di
+      loopback (`BOT_METRICS_ADDR`, bawaan `127.0.0.1:9898`), Prometheus `v3.5.0` dan Grafana `12.4.0`
+      (`network_mode: host`, hanya `127.0.0.1`), datasource dan dashboard "Bybit Bot Engine" terprovisi.
+      Belum dicentang karena target engine masih `down` (engine belum dijalankan).
 - Syarat lulus: bot jalan 4 minggu di demo tanpa campur tangan; tidak ada order ganda/yatim; semua stop
   jalan; pulih sendiri setelah restart dan putus koneksi; hasil tidak jauh dari backtest periode sama.
 
 ## Fase 3 — Lab riset ML dan AI agent (bisa paralel dengan Fase 2)
 
 - [ ] Fitur dihitung di Rust (`bot-core`) dan ditulis ke Parquet, supaya Python dan bot live memakai rumus sama.
+      Sebagian: `bot_core::features::compute_v2` (17 fitur, tes unit lulus). Belum ada penulis Parquet
+      (`crates/bot-ml`) dan tes paritas terhadap Python.
 - [x] `research/train_example.py` diperluas (ML v2): 17 fitur `v2` (opsi `baseline`), walk-forward
       ber-embargo (`HORIZON = EMBARGO = 4`), biaya `0.1%`/order (`0.2%` round-trip), Optuna deterministik
       dengan batas percobaan (`MAX_N_TRIALS = 50`), 20% data terakhir terkunci sebagai holdout default

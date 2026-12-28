@@ -3,6 +3,7 @@
 
 pub mod backtest;
 pub mod config;
+pub mod features;
 pub mod indicators;
 pub mod risk;
 pub mod signal;
