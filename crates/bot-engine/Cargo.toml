@@ -7,6 +7,7 @@ license.workspace = true
 # NautilusTrader berlisensi LGPL-3.0. Versi dikunci persis karena API Rust-nya masih berubah.
 [dependencies]
 bot-core = { path = "../bot-core" }
+bot-notify = { path = "../bot-notify" }
 nautilus-bybit = "=0.71.0"
 nautilus-live = { version = "=0.71.0", features = ["node"] }
 nautilus-trading = "=0.71.0"
@@ -19,4 +20,5 @@ nautilus-core = "=0.71.0"
 rust_decimal = "1"
 log = "0.4"
 anyhow.workspace = true
-tokio.workspace = true
+# net/io-util/time untuk server /metrics.
+tokio = { workspace = true, features = ["net", "io-util", "time"] }

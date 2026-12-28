@@ -2,6 +2,7 @@
 
 pub mod backtest;
 pub mod data;
+pub mod metrics;
 pub mod strategy;
 
 /// Tipe bar NautilusTrader, di-re-export agar crate lain tidak perlu dependensi `nautilus-model` sendiri.

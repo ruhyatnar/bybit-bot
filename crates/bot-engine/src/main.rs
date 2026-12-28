@@ -9,13 +9,15 @@
 //! Jalankan: cargo run -p bot-engine -- config/bot.toml
 //! Backtest: set mode = "backtest" di config; data dari [strategy].data_path.
 
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
 
 use bot_core::config::{BotConfig, Mode};
 use bot_engine::{
     backtest, data,
+    metrics::{self, Metrics},
     strategy::{EmaRiskStrategy, Journal},
 };
+use bot_notify::Notifier;
 use nautilus_bybit::{
     common::enums::{BybitEnvironment, BybitProductType},
     config::{BybitDataClientConfig, BybitExecutionClientConfig},
@@ -27,6 +29,9 @@ use nautilus_model::{
     identifiers::{AccountId, TraderId},
     instruments::Instrument,
 };
+
+/// Jeda heartbeat Telegram.
+const HEARTBEAT: Duration = Duration::from_secs(3600);
 
 fn bybit_environment(mode: Mode) -> anyhow::Result<BybitEnvironment> {
     match mode {
@@ -94,6 +99,12 @@ async fn main() -> anyhow::Result<()> {
         .with_reconciliation(true)
         .build()?;
 
+    // Metrik dan notifikasi hanya di demo/live; keduanya fail-safe dan tidak menghambat strategi.
+    let metrics = Arc::new(Metrics::default());
+    metrics::spawn_from_env(metrics.clone()).await;
+    let notifier = Notifier::from_env();
+    notifier.spawn_heartbeat(HEARTBEAT);
+
     let strategy = EmaRiskStrategy::new(
         instrument_id,
         data::bar_type(instrument_id),
@@ -104,7 +115,8 @@ async fn main() -> anyhow::Result<()> {
         Rc::new(RefCell::new(Journal::default())),
     )
     .with_state_file(&cfg.strategy.state_path)
-    .with_bot_capital(cfg.strategy.bot_capital);
+    .with_bot_capital(cfg.strategy.bot_capital)
+    .with_observability(metrics, notifier, mode.as_str());
     node.add_strategy(strategy)?;
     node.run().await?;
     Ok(())

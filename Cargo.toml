@@ -1,10 +1,10 @@
 [workspace]
 resolver = "3"
-members = ["crates/bot-core", "crates/bot-web", "crates/bot-agent", "crates/bot-engine", "crates/bot-db"]
+members = ["crates/bot-core", "crates/bot-web", "crates/bot-agent", "crates/bot-engine", "crates/bot-db", "crates/bot-notify"]
 # `cargo test` dan `cargo build` tanpa -p hanya membangun crate ringan.
 # bot-engine (NautilusTrader) dan bot-agent (bergantung pada bot-engine) dibangun dengan -p:
 #   cargo build -p bot-engine / cargo test -p bot-agent
-default-members = ["crates/bot-core", "crates/bot-web", "crates/bot-db"]
+default-members = ["crates/bot-core", "crates/bot-web", "crates/bot-db", "crates/bot-notify"]
 
 [workspace.package]
 version = "0.1.0"

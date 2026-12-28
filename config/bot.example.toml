@@ -26,3 +26,7 @@ state_path = "state/risk_state.toml"
 # Kosongkan untuk memakai seluruh ekuitas akun. Untuk isolasi penuh, tetap disarankan memakai
 # subaccount Bybit khusus bot. Jika ekuitas awal akun < bot_capital, bot menolak semua entry.
 # bot_capital = 1000.0
+
+# Metrik Prometheus (/metrics) diatur lewat env, bukan file ini:
+#   BOT_METRICS_ADDR=127.0.0.1:9898   # bawaan; hanya loopback, alamat lain menonaktifkan metrik
+# Notifikasi Telegram: isi TELEGRAM_BOT_TOKEN dan TELEGRAM_CHAT_ID di .env (kosong = mati).

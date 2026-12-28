@@ -3,13 +3,14 @@
 //! Keputusan ada di [`EmaRiskLogic`] (murni, diuji tanpa engine). [`EmaRiskStrategy`] hanya
 //! menerjemahkan keputusan itu menjadi order NautilusTrader.
 
-use std::{cell::RefCell, fmt::Debug, path::PathBuf, rc::Rc};
+use std::{cell::RefCell, fmt::Debug, path::PathBuf, rc::Rc, sync::Arc};
 
-use crate::data::SIZE_PRECISION;
+use crate::{data::SIZE_PRECISION, metrics::Metrics};
 use bot_core::{
     config::{RiskConfig, StrategyConfig},
     risk::{Decision, RiskGuard, RiskState},
 };
+use bot_notify::{Event, Notifier};
 use nautilus_common::actor::DataActor;
 use nautilus_indicators::{
     average::ema::ExponentialMovingAverage,
@@ -19,7 +20,7 @@ use nautilus_model::{
     accounts::Account,
     data::{Bar, BarType},
     enums::{OrderSide, OrderType},
-    events::{OrderDenied, OrderFilled, OrderRejected, PositionClosed},
+    events::{OrderDenied, OrderFilled, OrderRejected, OrderSubmitted, PositionClosed},
     identifiers::{ClientOrderId, InstrumentId, StrategyId},
     orders::Order,
     types::{Currency, Price, Quantity},
@@ -519,6 +520,11 @@ pub struct EmaRiskStrategy {
     pending_stop: Option<f64>,
     close_retries: u8,
     journal: Rc<RefCell<Journal>>,
+    metrics: Arc<Metrics>,
+    notifier: Notifier,
+    mode: String,
+    /// Nilai `is_killed()` pada bar sebelumnya, agar notifikasi kill hanya terkirim sekali.
+    was_killed: bool,
 }
 
 impl EmaRiskStrategy {
@@ -548,7 +554,43 @@ impl EmaRiskStrategy {
             pending_stop: None,
             close_retries: 0,
             journal,
+            metrics: Arc::default(),
+            notifier: Notifier::disabled(),
+            mode: String::new(),
+            was_killed: false,
         }
+    }
+
+    /// Metrik dan notifikasi untuk demo/live; backtest memakai bawaan (tanpa kirim).
+    pub fn with_observability(
+        mut self,
+        metrics: Arc<Metrics>,
+        notifier: Notifier,
+        mode: &str,
+    ) -> Self {
+        self.metrics = metrics;
+        self.notifier = notifier;
+        self.mode = mode.to_string();
+        self
+    }
+
+    /// Catat error yang sudah di-log: hitung di metrik dan kabari lewat notifikasi (non-blocking).
+    fn note_error(&self, context: &str, message: &str) {
+        self.metrics.error();
+        self.notifier.send(Event::Error {
+            context: context.into(),
+            message: message.into(),
+        });
+    }
+
+    fn notify_order(&self, side: OrderSide, qty: f64, price: Option<f64>, status: &str) {
+        self.notifier.send(Event::Order {
+            symbol: self.instrument_id.to_string(),
+            side: format!("{side:?}"),
+            qty,
+            price,
+            status: status.into(),
+        });
     }
 
     /// Lihat [`EmaRiskLogic::with_state_file`]. Untuk demo/live; backtest tanpa ini.
@@ -595,14 +637,22 @@ impl EmaRiskStrategy {
                 log::warn!("order beli {id} gagal: {reason}");
                 self.pending_stop = None;
             }
-            FailResponse::GiveUp => log::error!(
-                "order jual {id} gagal ({reason}); batas percobaan habis sampai bar berikutnya"
-            ),
+            FailResponse::GiveUp => {
+                log::error!(
+                    "order jual {id} gagal ({reason}); batas percobaan habis sampai bar berikutnya"
+                );
+                self.note_error(
+                    "order jual",
+                    &format!("gagal ({reason}); batas percobaan habis"),
+                );
+            }
             FailResponse::Flatten => {
                 self.close_retries += 1;
                 log::error!("order jual {id} gagal ({reason}); posisi ditutup");
+                self.note_error("order jual", &format!("gagal ({reason}); posisi ditutup"));
                 if let Err(e) = self.flatten() {
                     log::error!("gagal menutup posisi: {e}");
+                    self.note_error("tutup posisi", &e.to_string());
                 }
             }
         }
@@ -628,6 +678,7 @@ nautilus_strategy!(EmaRiskStrategy, {
         self.journal
             .borrow_mut()
             .record_fill(event.order_side == OrderSide::Buy, qty, px, fee);
+        self.notify_order(event.order_side, qty, Some(px), "terisi");
         if event.order_type == OrderType::StopMarket {
             self.journal.borrow_mut().stop_fills += 1;
             return;
@@ -644,8 +695,10 @@ nautilus_strategy!(EmaRiskStrategy, {
             .map_or(0.0, |m| m.as_f64());
         let Some(stop_qty) = net_fill_qty(qty, base_fee, SIZE_PRECISION) else {
             log::error!("qty fill bersih terlalu kecil untuk stop; posisi ditutup");
+            self.note_error("stop-loss", "qty fill bersih terlalu kecil; posisi ditutup");
             if let Err(e) = self.flatten() {
                 log::error!("gagal menutup posisi: {e}");
+                self.note_error("tutup posisi", &e.to_string());
             }
             return;
         };
@@ -670,8 +723,10 @@ nautilus_strategy!(EmaRiskStrategy, {
         if let Err(e) = self.submit_order(order, None, None, None) {
             // Posisi tanpa stop tidak boleh dibiarkan: tutup segera.
             log::error!("gagal memasang stop-loss: {e}; posisi ditutup");
+            self.note_error("stop-loss", &format!("gagal dipasang: {e}; posisi ditutup"));
             if let Err(e) = self.flatten() {
                 log::error!("gagal menutup posisi: {e}");
+                self.note_error("tutup posisi", &e.to_string());
             }
         }
     }
@@ -680,11 +735,27 @@ nautilus_strategy!(EmaRiskStrategy, {
         self.journal.borrow_mut().record_close();
     }
 
+    fn on_order_submitted(&mut self, event: OrderSubmitted) {
+        self.metrics.order_submitted();
+        let order = self.cache().order(&event.client_order_id).map(|o| {
+            (
+                o.order_side(),
+                o.quantity().as_f64(),
+                o.price().or(o.trigger_price()).map(|p| p.as_f64()),
+            )
+        });
+        if let Some((side, qty, price)) = order {
+            self.notify_order(side, qty, price, "terkirim");
+        }
+    }
+
     fn on_order_rejected(&mut self, event: OrderRejected) {
+        self.note_error("order", &format!("ditolak bursa: {}", event.reason));
         self.on_order_failed(event.client_order_id, event.reason.as_str());
     }
 
     fn on_order_denied(&mut self, event: OrderDenied) {
+        self.note_error("order", &format!("ditolak sebelum kirim: {}", event.reason));
         self.on_order_failed(event.client_order_id, event.reason.as_str());
     }
 });
@@ -722,14 +793,25 @@ impl DataActor for EmaRiskStrategy {
         // ts_event = waktu tutup bar dari bursa; ts_init hanya waktu diterima.
         let bar_ts = bar.ts_event.as_u64();
         let action = self.logic.on_bar(close, bar_ts, now, equity, in_position);
+        let killed = self.logic.is_killed();
         {
             let mut j = self.journal.borrow_mut();
             j.equity.push((bar_ts, equity));
-            j.killed = self.logic.is_killed();
+            j.killed = killed;
         }
+        self.metrics.on_bar(equity, in_position, killed, bar_ts);
+        self.notifier.set_status(&self.mode, Some(equity), killed);
+        if killed && !self.was_killed {
+            self.notifier.send(Event::KillSwitch {
+                source: "engine".into(),
+                reason: "kill switch aktif (RiskGuard atau file state)".into(),
+            });
+        }
+        self.was_killed = killed;
         match action {
             Action::Hold => Ok(()),
             Action::Rejected(why) => {
+                self.metrics.order_rejected();
                 log::info!("entry ditolak RiskGuard: {why}");
                 self.journal.borrow_mut().rejections.push(why);
                 Ok(())
