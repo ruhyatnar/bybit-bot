@@ -3,8 +3,17 @@
 Setiap fase punya syarat lulus. Jika belum lulus, jangan lanjut; perbaiki dulu.
 Prompt untuk memulai tiap fase di Claude Code ada di `docs/PROMPTS.md`.
 
-## Status saat ini (27 Des 2026)
+## Status saat ini (30 Des 2026)
 
+Commit kode terakhir `04bfad3` (28 Des 2026). Rencana ini ditinjau 30 Des 2026 dengan membandingkan kode repo ini
+dan `ruhyatnar/bybit-bot.py` (`23ee54c`). Tinjauan hanya membaca kode dan dokumentasi; tes dan bot tidak dijalankan,
+jadi angka tes di bawah berasal dari 27 Des 2026.
+
+- **Langkah berikutnya:** bagian 2A di Fase 2, berurutan mulai dari 2A.1. Engine belum pernah berjalan di demo.
+- **Dua risiko yang baru terlihat dari kode adapter `nautilus-bybit` 0.71.0** (belum dicoba di Bybit): stop-loss
+  spot belum tentu tergantung di bursa (2A.1), dan setelah restart di demo bot bisa mengira tidak punya posisi
+  (2A.2).
+- **Keputusan yang ditunggu:** lihat "Keputusan yang menunggu pemilik" di akhir dokumen.
 - **Fase 1:** kode selesai (termasuk perbaikan `bot_capital_matches` fail-closed, penolakan pasangan
   `bot_capital`/`account_baseline` timpang di `check_saved_state`, `lock_state_file_with_timeout`, dan
   `Action::Flatten` fail-closed), semua tes hijau (`bot-core` 30, `bot-web` 21 integrasi, `bot-engine`
@@ -68,7 +77,8 @@ Tujuan: strategi EMA cross milik sendiri di NautilusTrader yang memanggil `RiskG
 - [x] Strategi baru di `crates/bot-engine/src/strategy.rs` berbasis bar 1 jam (bukan quote), meniru pola
       contoh resmi `nautilus_trading::examples::strategies::ema_cross`.
 - [x] Setiap entry memanggil `RiskGuard::check_entry`; ukuran order dari `RiskGuard`, bukan konstanta.
-- [x] Stop-loss terpasang untuk setiap posisi; kill switch menutup posisi.
+- [x] Stop-loss terpasang untuk setiap posisi; kill switch menutup posisi. (Terbukti di `BacktestEngine`; di Bybit
+      belum, lihat 2A.1 dan 2A.4.)
 - [x] Backtest NautilusTrader dengan data CSV dari `research/fetch_klines.py`, termasuk biaya 0,1%.
       Jalankan: set `mode = "backtest"` di `config/bot.toml`, lalu `cargo run -p bot-engine -- config/bot.toml`.
 - [x] Tes unit untuk strategi (sinyal, ukuran, stop) dan tes yang membuktikan mode live ditolak tanpa izin.
@@ -126,8 +136,124 @@ Tujuan: strategi EMA cross milik sendiri di NautilusTrader yang memanggil `RiskG
       loopback (`BOT_METRICS_ADDR`, bawaan `127.0.0.1:9898`), Prometheus `v3.5.0` dan Grafana `12.4.0`
       (`network_mode: host`, hanya `127.0.0.1`), datasource dan dashboard "Bybit Bot Engine" terprovisi.
       Belum dicentang karena target engine masih `down` (engine belum dijalankan).
-- Syarat lulus: bot jalan 4 minggu di demo tanpa campur tangan; tidak ada order ganda/yatim; semua stop
-  jalan; pulih sendiri setelah restart dan putus koneksi; hasil tidak jauh dari backtest periode sama.
+
+Frontend Leptos dan grafik histori tidak menahan demo; kerjakan setelah 2A dan 2B.
+
+### 2A — Pengaman sebelum demo dibiarkan jalan sendiri
+
+Kerjakan berurutan. Semua butir masuk baris "Berisiko" di `AGENTS.md`: tes yang gagal lebih dulu, suite penuh, lalu
+`risk-judge`. Uji di Bybit hanya memakai mode `demo`.
+
+- [ ] **2A.1 Buktikan stop-loss tergantung di bursa.**
+  - Mengapa: `on_order_filled` mengirim `stop_market` dengan `reduce_only`. Adapter mengirim `triggerPrice` tanpa
+    `orderFilter`. Dokumentasi Bybit menyebut nilai bawaannya untuk spot adalah `Order` (order biasa), tetapi juga
+    menyebut order dengan `triggerPrice` otomatis menjadi order kondisional; `reduceOnly` tidak berlaku untuk spot.
+    Hasilnya belum pasti: tergantung seperti seharusnya, langsung terjual, atau ditolak. Tes yang ada memakai bursa
+    simulasi, jadi tidak menjawab ini.
+  - File: `crates/bot-engine/src/strategy.rs`; alat uji kecil khusus demo di `crates/bot-engine/examples/` yang
+    ukurannya tetap dari `RiskGuard` dan menolak mode lain.
+  - Lulus bila: (a) setelah beli terisi, Bybit menampilkan satu order kondisional yang belum terpicu dengan qty
+    dan harga yang benar; (b) proses engine dimatikan paksa, harga menyentuh stop, dan posisi tetap terjual;
+    (c) bila stop aktif tidak terlihat di bursa dalam 10 detik, posisi ditutup dan error terkirim.
+  - Bila gagal: jangan lanjut ke demo. Pilihannya memperbaiki adapter (`StopOrder` atau `tpslOrder`) atau menjaga
+    stop dari engine seperti versi Python, dengan akibat stop tidak jalan saat bot mati.
+- [ ] **2A.2 Kenali dan lindungi posisi setelah restart.**
+  - Mengapa: adapter tidak melaporkan posisi spot saat start. Di demo riwayat order juga selalu ditandai tidak
+    lengkap, sehingga fill lama hanya memperbarui order dan tidak membentuk posisi. Bot lalu menganggap dirinya
+    kosong: kill switch dan sinyal keluar tidak menjual BTC yang dipegang, dan `RiskGuard` bisa mengizinkan
+    pembelian kedua. `on_start` sekarang hanya berlangganan bar.
+  - File: `crates/bot-engine/src/strategy.rs` (`on_start`), `crates/bot-engine/src/main.rs`, state di
+    `crates/bot-core/src/risk.rs` atau file pendamping.
+  - Isi: simpan qty, harga masuk, harga stop, dan ID order stop. Saat start, cocokkan dengan saldo BTC dan order
+    terbuka di bursa. Entry ditolak sampai cocok. Posisi tanpa stop dipasangi stop, atau ditutup bila harga sudah
+    di bawah stop.
+  - Lulus bila: tes untuk tiga keadaan (posisi dengan stop, posisi tanpa stop, stop terisi saat bot mati); lalu di
+    demo proses dimatikan paksa saat memegang posisi, dan setelah start bot mengenali posisi itu, hanya ada satu
+    stop aktif, kill switch bisa menjualnya, dan tidak ada pembelian kedua.
+- [ ] **2A.3 Isi EMA dari lilin historis saat start.**
+  - Mengapa: EMA 50 dimulai dari kosong, jadi setelah setiap restart tidak ada sinyal masuk maupun keluar selama
+    sekitar 50 jam. Versi Python memuat `ema_slow * 4` lilin.
+  - File: `crates/bot-engine/src/strategy.rs` (`request_bars`, `on_historical_bars`).
+  - Lulus bila: pada bar live pertama setelah restart, EMA sama dengan engine yang tidak pernah berhenti (selisih
+    di bawah 0,01%), dan bar historis tidak pernah menghasilkan order.
+- [ ] **2A.4 Kill switch bekerja dalam hitungan detik.**
+  - Mengapa: `killed` di file state hanya dibaca di `on_bar`, jadi posisi bisa menunggu sampai 1 jam. Sebelum bar
+    pertama file state belum ada, sehingga `/api/kill` membalas `409`. Penjualan yang gagal 3 kali juga baru
+    dicoba lagi di bar berikutnya. Di Python, tiga posisi demo tertutup dalam sekitar 10 detik.
+  - File: `crates/bot-engine/src/strategy.rs` (timer 5 detik, `on_time_event`),
+    `crates/bot-web/src/state_file.rs`, dan teks "bar berikutnya" di `crates/bot-web/static/index.html`.
+  - Lulus bila: tes tanpa bar baru membuktikan posisi ditutup dan order dibatalkan tepat sekali; penjualan gagal
+    dicoba lagi lewat timer sampai posisi nol; kill sebelum bar pertama diterima dan mencegah entry; di demo posisi
+    tertutup paling lama 15 detik setelah tombol ditekan.
+- [ ] **2A.5 Batas rugi harian bertahan saat restart.**
+  - Mengapa: `RiskState` tidak menyimpan ekuitas awal hari, dan `RiskGuard::restore` memakai ekuitas saat itu.
+    Setiap restart memberi jatah rugi 2% yang baru.
+  - File: `crates/bot-core/src/risk.rs` (tambah hari UTC dan ekuitas awal hari), `crates/bot-engine/src/strategy.rs`,
+    `crates/bot-web/src/state_file.rs`, `crates/bot-db/src/lib.rs`. Pembanding snapshot di `bot-db` harus hanya
+    memakai kolom yang tersimpan di DB, supaya restart tidak menggandakan baris.
+  - Lulus bila: rugi 1,5%, restart di hari yang sama, lalu rugi 0,6% lagi menghasilkan penolakan; restart di hari
+    UTC berikutnya memulai hitungan baru; file state lama tetap terbaca.
+- [ ] **2A.6 Hitung pajak jual.**
+  - Mengapa: belum ada pajak di repo ini. Dokumen versi Python memakai 1% dari nilai jual dan bursa tidak
+    memotongnya, jadi ukuran posisi, batas rugi, dan backtest di sini terlalu optimistis. Pada volume backtest
+    2 tahun di Fase 1, pajaknya kira-kira 2.200 USDT, sekitar lima kali biaya bursa.
+  - File: `crates/bot-core/src/config.rs` (`sell_tax_rate`), `risk.rs`, `backtest.rs`;
+    `crates/bot-engine/src/strategy.rs`, `backtest.rs`; `research/train_example.py`; `config/bot.example.toml`.
+    Pajak terutang yang sudah terkumpul ikut disimpan di state.
+  - Lulus bila: dengan ekuitas 10.000 USDT, stop 2%, dan pajak 1%, ukuran posisi turun dari sekitar 2.273 menjadi
+    1.563 USDT; pajak 0% menghasilkan angka Fase 1 yang sama persis (`-1002.60 USDT`); laporan backtest 2 tahun
+    ditulis ulang dengan pajak dan pembanding beli lalu simpan.
+- [ ] **2A.7 Rem entry.** Hanya menahan pembelian baru, tidak pernah menahan penjualan.
+  - Mengapa: batas harian dan total baru bekerja setelah rugi besar. Nilai yang disetujui untuk versi Python: jeda
+    1 bar setelah keluar; 2 stop dalam 24 bar mengunci 12 bar; drawdown 5% dalam 72 bar (minimal 3 trade) mengunci
+    24 bar. Untuk Rust nilainya menunggu pemilik.
+  - File: modul baru di `crates/bot-core/src/`, dipanggil sebelum `RiskGuard::check_entry`; riwayat keluar yang
+    dibutuhkan ikut disimpan agar kunci bertahan saat restart.
+  - Lulus bila: tiap rem punya tes tepat di batas dan satu bar setelah kunci habis; alasan penolakan tercatat; sinyal
+    keluar, stop, dan kill switch tetap jalan saat terkunci; backtest dengan dan tanpa rem dilaporkan.
+
+### 2B — Alat pantau sebelum hitungan 4 minggu dimulai
+
+- [ ] **2B.1 Engine menulis order, posisi, dan jurnal sinyal ke PostgreSQL.**
+  - Mengapa: `orders` dan `positions` belum punya penulis, dan alasan entry ditolak hanya ada di log. Tanpa ini hasil
+    4 minggu tidak bisa diperiksa.
+  - File: `crates/bot-engine/src/strategy.rs`, `crates/bot-db/src/lib.rs`, migrasi baru untuk tabel sinyal (dijalankan
+    pemilik). Pakai antrean non-blocking seperti `bot-notify`; callback strategi tidak boleh menunggu DB.
+  - Isi jurnal: waktu bar, harga, stop, ukuran, diterima atau tidak, alasan, dan 17 fitur dari `compute_v2`. Hanya
+    pengamatan; tidak ada keputusan yang membacanya.
+  - Lulus bila: setiap sinyal masuk menghasilkan tepat satu baris, termasuk yang ditolak; DB mati tidak menunda atau
+    mengubah order; jumlah order di DB sama dengan riwayat order di Bybit.
+- [ ] **2B.2 Pemeriksa order yang tidak dikenal bot.** Tiap 5 menit, bandingkan order 24 jam terakhir di bursa dengan
+      tabel `orders`, lalu beri peringatan tanpa membatalkan atau menjual.
+  - Mengapa: order yang terkirim tepat sebelum crash bisa tidak tercatat. Strategi juga mengklaim order luar di
+    BTCUSDT (`external_order_instrument_ids`), sehingga order manual di akun yang sama ikut dibatalkan saat bot
+    menutup posisi. Bergantung pada 2B.1.
+  - Lulus bila: satu order manual di akun demo terdeteksi dalam 5 menit dan hanya dilaporkan sekali.
+- [ ] **2B.3 Pengawas terpisah, layanan, dan cadangan.**
+  - Mengapa: heartbeat Telegram berjalan di dalam proses engine, jadi ikut mati bersamanya. Berhentinya pesan mudah
+    terlewat.
+  - Isi: engine menulis detak ke file terpisah lewat timer 2A.4 (bukan file state risiko, supaya tidak berebut
+    kunci). Proses pengawas memeriksa tiap 30 detik, memberi peringatan bila detak lebih tua dari 2 menit saat ada
+    posisi, mengulang tiap 30 menit, dan memberi kabar saat pulih. Layanan systemd untuk engine, web, dan pengawas
+    di `deploy/`; PostgreSQL dan Grafana tetap di Docker Compose. Cadangan harian `pg_dump` dan `state/`, simpan 14
+    terakhir, tanpa `.env`.
+  - Lulus bila: engine dimatikan paksa saat memegang posisi, peringatan datang paling lama 3 menit, layanan menyala
+    sendiri, dan satu cadangan berhasil dipulihkan ke DB uji.
+  - Batas: pengawas di mesin yang sama tidak bisa memberi kabar bila mesinnya mati.
+- [ ] **2B.4 `docs/OPERASI.md`.** Cara memasang, memeriksa, menutup posisi manual saat bot mati, memulihkan cadangan, dan
+      menyalakan bot lagi setelah kill switch. Sekarang mematikan kill switch berarti menghapus file state, yang juga
+      menghapus modal awal; sediakan perintah khusus pemilik yang mencatat titik awal barunya.
+  - Lulus bila: pemilik mengikuti dokumen itu sekali di demo tanpa bantuan.
+- [ ] **2B.5 Akun demo khusus.** Jangan memakai kunci demo yang sama dengan `bybit-bot.py`: saldo dan ordernya tercampur,
+      dan uji "tidak ada order ganda" menjadi tidak sah. Ekuitas menghitung semua USDT dan BTC di akun, jadi BTC bawaan
+      akun demo ikut menggerakkan batas rugi.
+  - Lulus bila: hanya satu bot memakai kunci itu, dan saldo BTC nol sebelum start pertama.
+
+### Syarat lulus Fase 2
+
+- Hitungan 4 minggu baru dimulai setelah 2A dan 2B lulus.
+- Bot jalan 4 minggu di demo tanpa campur tangan; tidak ada order ganda/yatim; semua stop jalan; pulih sendiri setelah
+  restart dan putus koneksi; hasil tidak jauh dari backtest periode sama (setelah biaya dan pajak).
 
 ## Fase 3 — Lab riset ML dan AI agent (bisa paralel dengan Fase 2)
 
@@ -145,10 +271,39 @@ Tujuan: strategi EMA cross milik sendiri di NautilusTrader yang memanggil `RiskG
       `records_trial_in_db`; agen LLM tidak dijalankan; `bot-agent` keluar dari
       `default-members` karena bergantung pada `bot-engine`). Opsional: alat diekspos sebagai server MCP
       dengan `rmcp`.
+- [ ] **3.1 Batas data berdasarkan tanggal.** Data BTCUSDT sampai 28 Des 2026 sudah dipakai dalam riset versi Python,
+      termasuk uji akhir 23 Nov 2025 sampai 28 Des 2026. Karena itu holdout 20% terakhir di repo ini bukan bukti baru.
+      Batas 20% juga bergeser setiap kali data bertambah.
+  - File: `crates/bot-agent/src/lab.rs`, `research/train_example.py`.
+  - Lulus bila: agen dan tuning hanya melihat data sebelum 23 Nov 2025 00:00 UTC (batas yang sama dengan versi
+    Python), dan menambah lilin baru tidak mengubah batas itu. CSV sekarang baru mulai 27 Des 2024, jadi unduh
+    rentang yang lebih panjang lebih dulu.
+- [ ] **3.2 Pakai hasil uji maju dari `bybit-bot.py`.** Tiga aturan BTCUSDT sudah didaftarkan sebelum datanya ada: EMA
+      20/100 (4 jam), breakout 20/10 (harian), dan breakout 100/50 (4 jam). Rentang uji 31 Des 2026 sampai 31 Mar 2027,
+      dinilai sekali, paling cepat 1 Apr 2027.
+  - Aturan main: `research/prereg/fase3-uji-maju.json` di repo Python tidak boleh diubah (SHA-256 `bb0516af...`).
+    Ketiganya dilaporkan apa adanya; memilih yang terbaik bukan bukti.
+  - Lulus bila: hasil final ketiganya dicatat di repo ini. Aturan yang dipilih pemilik baru dipindahkan ke Rust
+    dengan tes bahwa sinyalnya sama dengan Python, lalu kembali ke Fase 1 dan 2.
+- [ ] **3.3 Utamakan strategi yang jarang trading.** Dengan pajak 1%, satu kali beli dan jual menelan sekitar 1,2%.
+      Hipotesis baru memakai lilin 4 jam atau harian; engine sekarang hanya menerima 1 jam (`BAR_SECS`, loader CSV).
 - Syarat lulus: setiap strategi temuan kembali ke Fase 1 dan 2 (backtest + 4 minggu demo) sebelum boleh live.
+
+### Hasil riset Python yang tidak perlu diulang
+
+- EMA 20/50 1 jam rugi sekitar 10% dan menyentuh kill switch di kedua repo.
+- Breakout 100/50 4 jam gugur di uji akhir (-0,05%, 6 trade). Uji maju di 3.2 menilainya lagi dengan data baru.
+- LightGBM 1 jam, dua putaran masing-masing 50 percobaan: tidak ada yang layak.
 
 ## Fase 4 — Live kecil (keputusan pemilik)
 
+- [ ] Hanya strategi yang lulus Fase 2 dan punya bukti dari data baru (3.2 atau uji maju lain yang didaftarkan lebih dulu).
+- [ ] 2A.1 dan 2A.2 diuji ulang di live dengan ukuran minimum. Jalur order live (WebSocket) dan riwayat ordernya berbeda
+      dari demo (REST), jadi lulus di demo tidak otomatis lulus di live.
+- [ ] Telegram terisi dan teruji; peringatan tidak boleh hanya masuk log.
+- [ ] Kunci live hanya `SpotTrade`, terikat IP, tanpa penarikan; satu host; config menolak `max_open_positions` lebih dari
+      1 di live (sekarang hanya menolak 0).
+- [ ] Ekspor penjualan bulanan dari PostgreSQL untuk pajak.
 - [ ] Pemilik sendiri membuat kunci live, mengisi `.env`, dan menyalakan `LIVE_TRADING_ENABLED=true`.
 - [ ] Modal yang siap hilang seluruhnya; ukuran order mendekati minimum bursa; 4–8 minggu.
 - Syarat lulus: perilaku sama dengan demo; selisih hasil dengan backtest bisa dijelaskan.
@@ -156,3 +311,26 @@ Tujuan: strategi EMA cross milik sendiri di NautilusTrader yang memanggil `RiskG
 ## Fase 5 — Naik bertahap
 
 - [ ] Modal dinaikkan sedikit demi sedikit setelah tiap tahap stabil; kill switch tetap aktif; tinjau log mingguan.
+- Usulan gerbang naik tahap dari versi Python (angka final ditentukan pemilik): minimal 30 trade dan 4 minggu di tahap
+  itu; naik paling banyak 2 kali lipat; modal turun satu tahap bila drawdown melewati separuh `max_total_drawdown`.
+
+## Yang sengaja tidak dibawa dari `bybit-bot.py`
+
+| Fitur | Alasan |
+| --- | --- |
+| `TrendSpot`, `RandomSpot` | Hanya untuk menguji alur order; yang pertama diperkirakan rugi, yang kedua sinyal acak. Alur order di sini diuji lewat 2A.1 |
+| Pair dinamis | Engine baru menangani satu pair. Tinjau lagi setelah Fase 2 lulus |
+| 3 posisi terbuka di demo | Batas tetap 1, sama dengan live |
+| Skor LightGBM bayangan | Belum ada model yang layak; versi Python juga menundanya |
+| Stop yang dijaga dari proses bot | Hanya cadangan bila 2A.1 gagal. Di Python posisi VVV rugi 6,1% karena bot mati saat harga melewati stop |
+
+## Keputusan yang menunggu pemilik
+
+1. **Tarif pajak jual (2A.6):** 1% atau 0,21%? Dokumen versi Python menyebut keduanya dan menyarankan konfirmasi ke
+   konsultan pajak. Usulan: pakai 1% sampai ada jawaban.
+2. **Nilai rem entry (2A.7):** pakai nilai yang sama dengan versi Python, atau angka lain?
+3. **Tempat bot Rust berjalan (2B.3, 2B.5):** VPS yang sama dengan bot Python atau mesin lain? VPS itu punya RAM 1,9 GB
+   dan pernah crash 29 Des 2026; PostgreSQL, Prometheus, dan Grafana menambah beban. Kunci demo harus terpisah selama
+   bot Python masih jalan.
+4. **Telegram:** wajib sebelum hitungan 4 minggu? Tanpa itu, peringatan pengawas hanya masuk log.
+5. **Hitungan 4 minggu:** apakah diulang bila kill switch menyala atau ada restart terencana?

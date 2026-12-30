@@ -25,10 +25,10 @@ Berhenti dan tunjukkan hasil backtest setelah biaya saat selesai.
 ## Fase 2
 
 ```
-Kerjakan Fase 2 di docs/BUILD_PLAN.md. Tambahkan migrasi sqlx, simpan order/posisi/audit dari
-bot-engine ke PostgreSQL, lalu bangun dashboard di bot-web dengan Leptos dan Lightweight Charts.
-Dashboard hanya mendengar di 127.0.0.1 dan butuh login. Tombol kill switch harus minta konfirmasi.
-Tambahkan notifikasi Telegram lewat teloxide. Semua kunci dari .env, jangan dari kode.
+Kerjakan butir 2A yang belum dicentang di docs/BUILD_PLAN.md, satu per satu dan berurutan mulai dari 2A.1.
+Baca kode adapter nautilus-bybit yang terpasang sebelum mengubah jalur order. Tulis tes yang gagal lebih dulu,
+lalu tunjukkan hasil syarat lulusnya. Uji di Bybit hanya di mode demo dan hanya setelah saya setujui. Berhenti
+setelah setiap butir. Jangan menyentuh mode live atau melonggarkan batas risiko.
 ```
 
 ## Fase 3
@@ -38,7 +38,7 @@ Kerjakan Fase 3 di docs/BUILD_PLAN.md. Pindahkan perhitungan fitur ke bot-core d
 Parquet, perluas research/train_example.py dengan walk-forward, embargo, biaya, dan Optuna dengan
 batas 50 percobaan. Ekspor model ke ONNX dan muat di Rust dengan crate ort, dengan tes bahwa
 prediksi Rust sama dengan Python. Agen di bot-agent hanya boleh memanggil backtest dan tidak boleh
-melihat 20% data terakhir.
+melihat data uji akhir (batas tanggal di butir 3.1).
 ```
 
 ## Kapan pun ada error
