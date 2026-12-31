@@ -23,6 +23,16 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("dashboard mendengarkan di http://{addr}");
     let mut state = AppState::new(Arc::new(cfg), mode, auth)
         .with_loopback_host_check(addr.ip().is_loopback() && !cookie_secure);
+    if let Ok(dir) = std::env::var("WEB_UI_DIR") {
+        state = state.with_ui_dir(dir);
+    }
+    for name in [bot_web::UI_JS_FILE, bot_web::UI_WASM_FILE] {
+        if !state.ui_dir.join(name).is_file() {
+            tracing::warn!(
+                "UI belum dibangun ({name} tidak ada); jalankan scripts/build-web-ui.sh"
+            );
+        }
+    }
     // Database opsional: tanpa DATABASE_URL dashboard tetap jalan. Migrasi tidak dijalankan otomatis.
     if let Some(pool) = bot_db::pool_from_env() {
         // Salinan best-effort state risiko ke DB; file state tetap sumber utama.

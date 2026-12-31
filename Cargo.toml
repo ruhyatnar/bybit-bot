@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/bot-core", "crates/bot-web", "crates/bot-agent", "crates/bot-engine", "crates/bot-db", "crates/bot-notify"]
+members = ["crates/bot-core", "crates/bot-web", "crates/bot-agent", "crates/bot-engine", "crates/bot-db", "crates/bot-notify", "crates/bot-web-ui"]
 # `cargo test` dan `cargo build` tanpa -p hanya membangun crate ringan.
 # bot-engine (NautilusTrader) dan bot-agent (bergantung pada bot-engine) dibangun dengan -p:
 #   cargo build -p bot-engine / cargo test -p bot-agent
@@ -21,3 +21,6 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "postgres", "migrate", "macros"] }
+
+[profile.release.package.bot-web-ui]
+opt-level = "z"

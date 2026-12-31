@@ -1,7 +1,9 @@
 //! Backend dashboard Fase 2 berbasis Axum 0.8.9 dengan autentikasi fail-closed,
 //! CSRF per sesi, rate limit login, dan kill switch atomik dua langkah.
-//! Kompilasi frontend Leptos WASM belum dijalankan karena toolchain belum terpasang.
+//! Frontend Leptos (CSR, WASM) dibangun terpisah oleh `scripts/build-web-ui.sh`; server hanya
+//! menyajikan shell statis dan dua berkas hasil build dari `ui_dir`.
 pub mod auth;
+mod candles;
 mod db_api;
 pub mod state_file;
 
@@ -15,7 +17,7 @@ use axum::{
     extract::{ConnectInfo, DefaultBodyLimit, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
-    response::{Html, IntoResponse, Redirect, Response},
+    response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
 use bot_core::config::{BotConfig, Mode};
@@ -31,6 +33,11 @@ use crate::state_file::{KillError, RiskStateDto, activate_kill_switch, read_risk
 
 pub const DEFAULT_BIND_ADDR: &str = "127.0.0.1:8080";
 const MAX_BODY_BYTES: usize = 8 * 1024;
+const MAX_UI_FILE_BYTES: u64 = 32 * 1024 * 1024;
+pub const DEFAULT_UI_DIR: &str = "target/bot-web-ui";
+/// Satu-satunya nama berkas hasil build yang pernah dibuka dari `ui_dir`.
+pub const UI_JS_FILE: &str = "bot_web_ui.js";
+pub const UI_WASM_FILE: &str = "bot_web_ui_bg.wasm";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// Batas ping DB di /api/state; lewat batas dianggap DB tidak tersedia.
 const DB_PING_TIMEOUT: Duration = Duration::from_millis(500);
@@ -39,7 +46,8 @@ const DB_PING_TIMEOUT: Duration = Duration::from_millis(500);
 async fn within(limit: Duration, check: impl std::future::Future<Output = bool>) -> bool {
     tokio::time::timeout(limit, check).await.unwrap_or(false)
 }
-const CSP_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+/// 'wasm-unsafe-eval' hanya untuk mengompilasi WebAssembly; tidak mengizinkan eval JavaScript.
+const CSP_POLICY: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 
 #[derive(Clone)]
 pub struct AppState {
@@ -50,6 +58,10 @@ pub struct AppState {
     pub rate_limiter: LoginRateLimiter,
     pub state_file_lock: Arc<Mutex<()>>,
     pub state_path: PathBuf,
+    /// CSV sumber lilin untuk /api/candles.
+    pub data_path: PathBuf,
+    /// Folder hasil `scripts/build-web-ui.sh`.
+    pub ui_dir: PathBuf,
     pub enforce_loopback_host: bool,
     /// Pool PostgreSQL opsional; `None` berarti dashboard berjalan tanpa database.
     pub db: Option<bot_db::PgPool>,
@@ -58,6 +70,7 @@ pub struct AppState {
 impl AppState {
     pub fn new(config: Arc<BotConfig>, mode: Mode, auth: AuthConfig) -> Self {
         let state_path = PathBuf::from(&config.strategy.state_path);
+        let data_path = PathBuf::from(&config.strategy.data_path);
         Self {
             config,
             mode,
@@ -66,6 +79,8 @@ impl AppState {
             rate_limiter: LoginRateLimiter::default(),
             state_file_lock: Arc::new(Mutex::new(())),
             state_path,
+            data_path,
+            ui_dir: PathBuf::from(DEFAULT_UI_DIR),
             enforce_loopback_host: false,
             db: None,
         }
@@ -78,6 +93,16 @@ impl AppState {
 
     pub fn with_state_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.state_path = path.into();
+        self
+    }
+
+    pub fn with_data_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.data_path = path.into();
+        self
+    }
+
+    pub fn with_ui_dir(mut self, path: impl Into<PathBuf>) -> Self {
+        self.ui_dir = path.into();
         self
     }
 
@@ -243,12 +268,27 @@ struct StateResponse {
 pub fn app(state: AppState) -> Router {
     Router::new()
         .route("/api/health", get(|| async { Json(Health { ok: true }) }))
-        .route("/login", get(login_page))
+        .route("/login", get(app_page))
         .route("/api/login", post(login_handler))
+        .route("/static/app.html", get(app_page))
+        .route("/static/boot.js", get(boot_js))
         .route("/static/styles.css", get(styles_css))
-        .route("/static/login.js", get(login_js))
-        .route("/static/dashboard.js", get(dashboard_js))
-        .route("/static/chart-adapter.js", get(chart_adapter_js))
+        .route("/static/vendor/lightweight-charts-5.4.0.js", get(charts_js))
+        .route(
+            "/static/vendor/fira-sans-latin-400-normal.woff2",
+            get(font_400),
+        )
+        .route(
+            "/static/vendor/fira-sans-latin-600-normal.woff2",
+            get(font_600),
+        )
+        .route(
+            "/static/vendor/LICENSE-lightweight-charts.txt",
+            get(license_charts),
+        )
+        .route("/static/vendor/LICENSE-fira-sans.txt", get(license_fira))
+        .route("/ui/bot_web_ui.js", get(ui_js))
+        .route("/ui/bot_web_ui_bg.wasm", get(ui_wasm))
         .route("/", get(index))
         .route("/api/status", get(status_handler))
         .route("/api/state", get(state_handler))
@@ -256,6 +296,7 @@ pub fn app(state: AppState) -> Router {
         .route("/api/pnl", get(db_api::pnl_handler))
         .route("/api/trades", get(db_api::trades_handler))
         .route("/api/audit", get(db_api::audit_handler))
+        .route("/api/candles", get(candles::candles_handler))
         .route("/api/kill", post(kill_handler))
         .route("/api/logout", post(logout_handler))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
@@ -337,7 +378,8 @@ async fn request_timeout(req: Request, next: Next) -> Response {
 }
 
 async fn security_headers(req: Request, next: Next) -> Response {
-    let is_static = req.uri().path().starts_with("/static/");
+    let path = req.uri().path();
+    let is_static = path.starts_with("/static/") || path.starts_with("/ui/");
     let mut res = next.run(req).await;
     let headers = res.headers_mut();
     headers.insert(
@@ -365,8 +407,18 @@ async fn security_headers(req: Request, next: Next) -> Response {
     res
 }
 
-async fn login_page() -> Html<&'static str> {
-    Html(include_str!("../static/login.html"))
+async fn app_page() -> Response {
+    asset_response(
+        "text/html; charset=utf-8",
+        include_str!("../static/app.html"),
+    )
+}
+
+async fn boot_js() -> Response {
+    asset_response(
+        "application/javascript; charset=utf-8",
+        include_str!("../static/boot.js"),
+    )
 }
 
 async fn styles_css() -> Response {
@@ -376,28 +428,75 @@ async fn styles_css() -> Response {
     )
 }
 
-async fn login_js() -> Response {
+async fn charts_js() -> Response {
     asset_response(
         "application/javascript; charset=utf-8",
-        include_str!("../static/login.js"),
+        include_str!("../static/vendor/lightweight-charts-5.4.0.js"),
     )
 }
 
-async fn dashboard_js() -> Response {
+async fn font_400() -> Response {
     asset_response(
-        "application/javascript; charset=utf-8",
-        include_str!("../static/dashboard.js"),
+        "font/woff2",
+        include_bytes!("../static/vendor/fira-sans-latin-400-normal.woff2"),
     )
 }
 
-async fn chart_adapter_js() -> Response {
+async fn font_600() -> Response {
     asset_response(
-        "application/javascript; charset=utf-8",
-        include_str!("../static/chart-adapter.js"),
+        "font/woff2",
+        include_bytes!("../static/vendor/fira-sans-latin-600-normal.woff2"),
     )
 }
 
-fn asset_response(content_type: &'static str, body: &'static str) -> Response {
+async fn license_charts() -> Response {
+    asset_response(
+        "text/plain; charset=utf-8",
+        include_str!("../static/vendor/LICENSE-lightweight-charts.txt"),
+    )
+}
+
+async fn license_fira() -> Response {
+    asset_response(
+        "text/plain; charset=utf-8",
+        include_str!("../static/vendor/LICENSE-fira-sans.txt"),
+    )
+}
+
+async fn ui_js(State(s): State<AppState>) -> Response {
+    ui_file(&s, UI_JS_FILE, "application/javascript; charset=utf-8").await
+}
+
+async fn ui_wasm(State(s): State<AppState>) -> Response {
+    ui_file(&s, UI_WASM_FILE, "application/wasm").await
+}
+
+/// Hanya nama tetap di bawah `ui_dir` yang dibuka (tanpa path dari klien).
+async fn ui_file(s: &AppState, name: &'static str, content_type: &'static str) -> Response {
+    let path = s.ui_dir.join(name);
+    let read = tokio::task::spawn_blocking(move || read_ui_file(&path)).await;
+    match read {
+        Ok(Some(bytes)) => asset_response(content_type, bytes),
+        _ => api_error(StatusCode::NOT_FOUND, "UI belum dibangun."),
+    }
+}
+
+fn read_ui_file(path: &std::path::Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_UI_FILE_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_UI_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= MAX_UI_FILE_BYTES).then_some(bytes)
+}
+
+fn asset_response(content_type: &'static str, body: impl IntoResponse) -> Response {
     (
         StatusCode::OK,
         [(header::CONTENT_TYPE, HeaderValue::from_static(content_type))],
@@ -410,7 +509,7 @@ async fn index(State(s): State<AppState>, headers: HeaderMap) -> Response {
     if authenticated_session(&s, &headers).is_none() {
         return Redirect::to("/login").into_response();
     }
-    Html(include_str!("../static/index.html")).into_response()
+    app_page().await
 }
 
 async fn status_handler(State(s): State<AppState>, headers: HeaderMap) -> Response {

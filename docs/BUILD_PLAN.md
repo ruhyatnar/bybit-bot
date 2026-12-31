@@ -3,11 +3,16 @@
 Setiap fase punya syarat lulus. Jika belum lulus, jangan lanjut; perbaiki dulu.
 Prompt untuk memulai tiap fase di Claude Code ada di `docs/PROMPTS.md`.
 
-## Status saat ini (30 Des 2026)
+## Status saat ini (31 Des 2026)
 
-Commit kode terakhir `04bfad3` (28 Des 2026). Rencana ini ditinjau 30 Des 2026 dengan membandingkan kode repo ini
-dan `ruhyatnar/bybit-bot.py` (`23ee54c`). Tinjauan hanya membaca kode dan dokumentasi; tes dan bot tidak dijalankan,
-jadi angka tes di bawah berasal dari 27 Des 2026.
+Per 31 Des 2026, UI dashboard `bot-web` sudah berpindah dari HTML/CSS/JS statis ke Leptos 0.8.23 CSR
+(WebAssembly, `crates/bot-web-ui`) bersama endpoint `GET /api/candles` (CSV `strategy.data_path`).
+Seluruh suite tes dan lint lulus (`bot-core` 40, `bot-db` 4 + 3 ignored, `bot-notify` 7, `bot-web`
+2 unit + 36 integrasi + 8 kontrak + 1 ignored, `bot-web-ui` 19, `bot-engine` 47 lib + 3 bin + 4
+`tests/rejection.rs`, `bot-agent` 8 + 2 ignored, `research` 21 pytest; `cargo fmt --check`, `cargo clippy`
+workspace/`bot-engine`/`bot-agent`/`bot-web-ui` WASM), ditambah pemeriksaan browser `playwright-cli` pada
+1280x800 dan 390x844 (terisolasi tanpa DB) dan tinjauan keamanan diff (`AMAN`). Rencana pengaman 2A/2B
+tetap merujuk tinjauan 30 Des 2026 terhadap `ruhyatnar/bybit-bot.py` (`23ee54c`).
 
 - **Langkah berikutnya:** bagian 2A di Fase 2, berurutan mulai dari 2A.1. Engine belum pernah berjalan di demo.
 - **Dua risiko yang baru terlihat dari kode adapter `nautilus-bybit` 0.71.0** (belum dicoba di Bybit): stop-loss
@@ -28,16 +33,16 @@ jadi angka tes di bawah berasal dari 27 Des 2026.
   paritas diagnostik `GET /api/state` di `crates/bot-web/src/state_file.rs` untuk file state
   legacy/invalid. Smoke test browser `bot-web` lulus di `375×812` dan `1440×900` (terisolasi di `/tmp`).
 - **Fase 2:** persistensi state risiko ke file (dengan kunci lintas proses `lock_state_file_with_timeout`)
-  dan backend `bot-web` + UI statis HTML/CSS/JS (autentikasi sesi, CSRF, CSP, rate limit login,
-  `with_loopback_host_check`, kill switch atomik dua langkah) sudah diimplementasikan. Skema migrasi sqlx
-  (`migrations/`) dan crate `crates/bot-db` (sqlx 0.8.6, query runtime) sudah dibuat dan lulus tes tanpa DB.
-  `docker compose up`, migrasi sqlx (`init`), dan tes DB nyata (`--ignored`) sudah
-  dijalankan pada DB `bot` dan `bot_test`, dan lulus. Endpoint DB `bot-web`, sinkron state risiko, dan
-  pencatatan percobaan `bot-agent` (termasuk yang ditolak) sudah diuji pada `bot_test`. Tabel `orders`/`positions` belum punya penulis dari engine,
-  jadi halaman posisi/PnL/log trade kosong sampai fase berikutnya. Notifikasi Telegram (`bot-notify`),
-  metrik Prometheus engine, dan dashboard Grafana sudah dibuat (commit `cc19f8f`), tetapi belum
-  diverifikasi dengan engine berjalan atau bot Telegram nyata. Frontend Leptos WASM dan grafik histori
-  belum dimulai.
+  dan `bot-web` (axum 0.8.9 + UI Leptos 0.8.23 CSR WASM di `crates/bot-web-ui`, autentikasi sesi, CSRF, CSP,
+  rate limit login, `with_loopback_host_check`, kill switch atomik dua langkah, `/api/candles`) sudah
+  diimplementasikan dan diverifikasi di browser. Skema migrasi sqlx (`migrations/`) dan crate `crates/bot-db`
+  (sqlx 0.8.6, query runtime) sudah dibuat dan lulus tes tanpa DB. `docker compose up`, migrasi sqlx (`init`),
+  dan tes DB nyata (`--ignored`) sudah dijalankan pada DB `bot` dan `bot_test`, dan lulus. Endpoint DB
+  `bot-web`, sinkron state risiko, dan pencatatan percobaan `bot-agent` (termasuk yang ditolak) sudah diuji
+  pada `bot_test`. Tabel `orders`/`positions` belum punya penulis dari engine, jadi halaman posisi/PnL/log
+  trade kosong sampai fase berikutnya. Notifikasi Telegram (`bot-notify`), metrik Prometheus engine, dan
+  dashboard Grafana sudah dibuat (commit `cc19f8f`), tetapi belum diverifikasi dengan engine berjalan atau
+  bot Telegram nyata. Grafik histori lilin masih berasal dari CSV `strategy.data_path`, belum dari PostgreSQL.
 - **Keputusan pemilik (27 Des 2026):** mode hanya `demo` dan `live` (mainnet); pembersihan seluruh
   referensi dari kode, config, skrip, dan dokumentasi dikerjakan, begitu pula tinjauan keamanan ulang.
   Migrasi yang berlaku: hanya `20261227120000_init` (terverifikasi di `migrations/` dan `sqlx migrate info`
@@ -114,20 +119,25 @@ Tujuan: strategi EMA cross milik sendiri di NautilusTrader yang memanggil `RiskG
       sumber utama engine. Tugas latar `bot_db::spawn_risk_state_sync` di `bot-web` diuji pada DB nyata
       `bot_test` lewat `sinkron_state_risiko_hanya_mencatat_perubahan`: snapshot pertama tercatat, state
       yang sama tidak menambah baris, perubahan `killed` menambah baris, dan restart tidak menggandakan.
-- [x] `bot-web` (backend axum 0.8.9 + UI statis HTML/CSS/JS offline-safe): login fail-closed
+- [x] `bot-web` (backend axum 0.8.9; UI statis awal kini diganti Leptos CSR WASM): login fail-closed
       (`WEB_USERNAME`/`WEB_PASSWORD`), sesi in-memory TTL 12 jam, CSRF per sesi, CSP ketat, rate limiter
       login, cookie `Secure` (`WEB_COOKIE_SECURE=true` wajib untuk bind non-loopback; disarankan di
       belakang terminator TLS), `with_loopback_host_check` anti DNS rebinding, `/api/health` publik,
-      `/` redirect `303` ke `/login`, `/api/status`, `/api/state`, `/api/logout`, dan `/api/kill`
-      dengan konfirmasi eksplisit serta respons `503` saat state lock sibuk.
+      `/` redirect `303` ke `/login`, `/api/status`, `/api/state`, `/api/candles`, `/api/logout`, dan
+      `/api/kill` dengan konfirmasi eksplisit serta respons `503` saat state lock sibuk.
 - [x] Endpoint posisi, PnL, dan log trade di `bot-web` dari PostgreSQL, `db_connected` nyata, 503 bila DB
       tidak tersedia. Terbukti: tes tanpa DB (503) dan `db_endpoints_return_items_with_real_db` pada
       `bot_test`. Catatan: engine belum menulis `orders`/`positions`, jadi data riil masih kosong.
       Keputusan PnL (27 Des 2026): `pnl_summary(pool, mode)` hanya menjumlahkan posisi pada mode aktif
       bot-web (`demo` saat ini; bind parameter), sehingga baris `backtest`/`live` tidak tercampur.
       Mode bot hanya `demo` dan `live`; CHECK skema hanya mengizinkan `demo`, `live`, `backtest`.
-- [ ] Frontend Leptos (`cargo-leptos` WASM) dengan grafik TradingView Lightweight Charts yang memuat
-      histori dari PostgreSQL (saat ini baru tersedia adapter offline-safe lokal tanpa CDN).
+- [x] Frontend Leptos 0.8.23 CSR (WASM, `crates/bot-web-ui`) dengan grafik TradingView Lightweight Charts
+      lokal: dibangun lewat `scripts/build-web-ui.sh`, disajikan `bot-web`, dan diperiksa di browser
+      (31 Des 2026, playwright-cli 1280x800 dan 390x844, tanpa DB, file state sementara): login,
+      keempat halaman, grafik lilin + EMA 20/50, alur kill switch sampai `killed = true`, logout, tanpa
+      pelanggaran CSP. Histori lilin berasal dari CSV `strategy.data_path` (`/api/candles`), belum dari
+      PostgreSQL. Tabel dan grafik PnL baru diperiksa dengan respons palsu di browser uji, belum dengan DB
+      nyata; tabel posisi dan order tetap kosong sampai engine menulis ke DB.
 - [ ] Notifikasi Telegram (teloxide): heartbeat tiap jam, setiap order, error, kill switch. Kode selesai
       (`crates/bot-notify`, teloxide `=0.17.0`, antrean non-blocking, mati aman bila env kosong; dipakai
       engine). Tes unit memakai sink palsu. Belum diuji dengan bot Telegram nyata, dan kill switch dari
@@ -137,7 +147,8 @@ Tujuan: strategi EMA cross milik sendiri di NautilusTrader yang memanggil `RiskG
       (`network_mode: host`, hanya `127.0.0.1`), datasource dan dashboard "Bybit Bot Engine" terprovisi.
       Belum dicentang karena target engine masih `down` (engine belum dijalankan).
 
-Frontend Leptos dan grafik histori tidak menahan demo; kerjakan setelah 2A dan 2B.
+Frontend Leptos CSR sudah selesai (lilin dari CSV); pemindahan histori lilin ke PostgreSQL dan penulis
+`orders`/`positions` dari engine tidak menahan demo dan dikerjakan setelah 2A dan 2B.
 
 ### 2A — Pengaman sebelum demo dibiarkan jalan sendiri
 
@@ -181,7 +192,7 @@ Kerjakan berurutan. Semua butir masuk baris "Berisiko" di `AGENTS.md`: tes yang 
     pertama file state belum ada, sehingga `/api/kill` membalas `409`. Penjualan yang gagal 3 kali juga baru
     dicoba lagi di bar berikutnya. Di Python, tiga posisi demo tertutup dalam sekitar 10 detik.
   - File: `crates/bot-engine/src/strategy.rs` (timer 5 detik, `on_time_event`),
-    `crates/bot-web/src/state_file.rs`, dan teks "bar berikutnya" di `crates/bot-web/static/index.html`.
+    `crates/bot-web/src/state_file.rs`, dan teks "bar berikutnya" di `crates/bot-web-ui/src`.
   - Lulus bila: tes tanpa bar baru membuktikan posisi ditutup dan order dibatalkan tepat sekali; penjualan gagal
     dicoba lagi lewat timer sampai posisi nol; kill sebelum bar pertama diterima dan mencegah entry; di demo posisi
     tertutup paling lama 15 detik setelah tombol ditekan.

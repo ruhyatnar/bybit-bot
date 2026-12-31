@@ -62,6 +62,11 @@ fn parse_params(uri: &Uri, allow_open: bool) -> Result<Params, &'static str> {
     Ok(out)
 }
 
+/// Untuk endpoint lain yang hanya menerima `limit` (sekali, bilangan bulat).
+pub(crate) fn parse_limit(uri: &Uri) -> Result<Option<i64>, &'static str> {
+    parse_params(uri, false).map(|p| p.limit)
+}
+
 fn bad_request(msg: &'static str) -> Response {
     api_error(StatusCode::BAD_REQUEST, msg)
 }

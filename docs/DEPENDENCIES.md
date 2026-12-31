@@ -1,6 +1,6 @@
 # Dependensi komputer
 
-Diperiksa 26 Des 2026. Jalankan `scripts/check-deps.sh` (macOS, Linux, WSL) atau
+Diperiksa 31 Des 2026. Jalankan `scripts/check-deps.sh` (macOS, Linux, WSL) atau
 `scripts/check-deps.ps1` (Windows PowerShell) untuk melihat apa yang sudah terpasang.
 
 ## Perangkat keras
@@ -41,7 +41,7 @@ dan `cargo check` ~1 menit.
 | Alat | Fase | Untuk apa | Cek |
 | --- | --- | --- | --- |
 | Docker Desktop / Docker Engine + Compose | 2 | PostgreSQL dan Grafana | `docker --version`, `docker compose version` |
-| Target WebAssembly + cargo-leptos 0.3.x | 2 | Frontend Leptos | `rustup target list --installed`, `cargo leptos --version` |
+| Target `wasm32-unknown-unknown` + wasm-bindgen-cli 0.2.130 | 2 | Membangun UI Leptos; versi CLI harus sama dengan crate `wasm-bindgen` di `Cargo.lock` | `rustup target list --installed`, `wasm-bindgen --version` |
 | sqlx-cli 0.9.x | 2 | Migrasi database | `sqlx --version` |
 | VS Code + ekstensi rust-analyzer | semua | Editor | — |
 | Kunci API Anthropic | 3 | Agen riset `bot-agent` (berbayar per pemakaian) | — |
@@ -97,9 +97,15 @@ curl -fsSL https://claude.ai/install.sh | bash   # atau: brew install --cask cla
 
 ```bash
 rustup target add wasm32-unknown-unknown
-cargo install cargo-leptos --locked
+cargo install wasm-bindgen-cli --version 0.2.130 --locked   # harus sama dengan crate wasm-bindgen
 cargo install sqlx-cli --no-default-features --features rustls,postgres --locked
 ```
+
+Crate UI (`crates/bot-web-ui`, di luar `default-members`): `leptos` 0.8.23 (fitur `csr`), `wasm-bindgen`
+`=0.2.130` (dipin agar sama dengan CLI), `web-sys` 0.3.107, `js-sys` 0.3.107, `gloo-net` 0.8.0 (fetch),
+`serde` 1.0.230, `serde_json` 1.0.157, `serde-wasm-bindgen` 0.6.5 (data grafik). Aset vendor lokal di
+`crates/bot-web/static/vendor/`: Lightweight Charts 5.4.0 (Apache-2.0) dan Fira Sans 400/600 (SIL OFL 1.1),
+lengkap dengan berkas lisensi.
 
 Docker: Linux pakai Docker Engine + plugin Compose dari docs.docker.com; macOS dan Windows pakai
 Docker Desktop (di Windows membutuhkan WSL 2).

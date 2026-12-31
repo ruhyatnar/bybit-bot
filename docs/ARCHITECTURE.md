@@ -16,8 +16,8 @@ bot-engine (NautilusTrader LiveNode + adapter Bybit)
 PostgreSQL (order, posisi, audit, hasil eksperimen)   Parquet (data historis, fitur)
           │                                                 │
           ▼                                                 ▼
-bot-web (axum 0.8.9 REST + UI statis HTML/JS;     research/ (Python: Polars, LightGBM, Optuna)
-         target frontend Leptos belum aktif)      bot-agent (Rig + Claude, hanya backtest)
+bot-web (axum 0.8.9 REST + UI Leptos CSR/WASM)     research/ (Python: Polars, LightGBM, Optuna)
+                                                  bot-agent (Rig + Claude, hanya backtest)
                                                   model → ONNX (bila tidak abstain) → Rust via ort
 ```
 
@@ -31,7 +31,7 @@ bot-web (axum 0.8.9 REST + UI statis HTML/JS;     research/ (Python: Polars, Lig
 | Data operasional | PostgreSQL + sqlx 0.8.6 | Andal, mudah dicadangkan | SQLite untuk awal |
 | ML | Latih di Python, jalankan ONNX di Rust (`ort`) | Ekosistem ML Python jauh lebih lengkap | linfa, burn, candle |
 | AI agent | Rig 0.47.2 + Claude, alat lewat MCP (`rmcp`) bila perlu | Pustaka agen Rust paling banyak dipakai, mendukung Anthropic | Panggil API model langsung |
-| Web | axum 0.8.9 + UI statis HTML/CSS/JS offline-safe (hook adapter TradingView Lightweight Charts lokal); target Leptos 0.8 | Backend & proteksi keamanan di Rust; kompilasi Leptos WASM belum dijalankan karena toolchain belum terpasang | React/SvelteKit + TypeScript |
+| Web | axum 0.8.9 + UI Leptos 0.8.23 (CSR, WASM) dengan TradingView Lightweight Charts 5.4.0 lokal | API JSON axum yang sudah dikeraskan tidak berubah; UI hanya klien, tanpa SSR/server function, jadi tanpa permukaan serangan tambahan | React/SvelteKit + TypeScript |
 | Operasional | Docker Compose, tracing, Prometheus + Grafana, teloxide | Sederhana untuk satu VPS | systemd |
 
 Tidak dipakai sebagai inti: **barter-rs** (untuk Bybit hanya data publik, eksekusi baru Binance dan
@@ -104,10 +104,40 @@ tidak menjalankan migrasi sendiri.
 
 ## Dashboard web (`bot-web`)
 
-Backend axum (`crates/bot-web/src/lib.rs`, `auth.rs`, `state_file.rs`) saat ini menyajikan HTML/CSS/JS
-statis tertanam (`crates/bot-web/static/*`) dengan hook adapter offline-safe untuk bundel lokal
-TradingView Lightweight Charts (tanpa CDN). Target kompilasi Leptos WASM belum aktif. Integrasi PostgreSQL sudah aktif: `db_connected` nyata, dan
-`/api/positions`, `/api/pnl`, `/api/trades`, `/api/audit` membaca DB (503 bila tidak tersedia).
+Backend axum (`crates/bot-web/src/lib.rs`, `auth.rs`, `state_file.rs`) menyajikan UI Leptos 0.8.23 (CSR
+saja, tanpa SSR, hydrate, server function, atau cargo-leptos) dari crate `crates/bot-web-ui`. Alasan: API JSON
+axum yang sudah dikeraskan tetap apa adanya dan UI hanya kliennya, jadi tidak ada permukaan serangan tambahan.
+`bot-web-ui` masuk `members` workspace tetapi tidak `default-members` (seperti `bot-engine`).
+Integrasi PostgreSQL aktif: `db_connected` nyata, dan `/api/positions`, `/api/pnl`, `/api/trades`,
+`/api/audit` membaca DB (503 bila tidak tersedia). Tabel posisi dan order tetap kosong sampai engine menulis ke DB;
+audit sudah berisi kill switch dari `bot-web`.
+
+### UI Leptos (build dan penyajian)
+
+- **Build:** `bash scripts/build-web-ui.sh` memeriksa versi CLI `wasm-bindgen` sama dengan crate di
+  `Cargo.lock`, membangun target `wasm32-unknown-unknown` release (`opt-level = "z"` hanya untuk paket ini),
+  lalu `wasm-bindgen --target web` ke `target/bot-web-ui` (`bot_web_ui.js`, `bot_web_ui_bg.wasm`).
+- **Shell:** `app.html` satu-satunya halaman untuk `/` dan `/login`. `boot.js` memuat `/ui/bot_web_ui.js`;
+  bila UI belum dibangun, ia menampilkan pesan Indonesia. Aset `/static/*` (shell, `boot.js`, `styles.css`,
+  vendor) tertanam di biner.
+- **Rute `/ui/`:** `GET /ui/bot_web_ui.js` dan `/ui/bot_web_ui_bg.wasm` publik, dibaca saat request dari
+  `WEB_UI_DIR` (bawaan `target/bot-web-ui`, relatif terhadap folder kerja, jadi jalankan dari root repo).
+  Hanya dua nama tetap itu yang dibuka, batas 32 MiB, `404` bila tidak ada, `Cache-Control: no-cache`.
+  Saat start, peringatan dicatat bila salah satu belum ada.
+- **`GET /api/candles?limit=N`** (sesi): `limit` bawaan 300, dijepit 1..=1000; hanya `limit` yang boleh
+  (selain itu `400`). Sumber file CSV `strategy.data_path`, bukan PostgreSQL. EMA cepat dan lambat dihitung
+  atas seluruh deret lalu dipotong ke `limit` bar terakhir; `time` dalam detik unix. Respons: `source`, `file`
+  (hanya nama file), `symbol`, `timeframe`, `ema_fast_period`, `ema_slow_period`, `last_ts`, `candles`,
+  `ema_fast`, `ema_slow`. Data tidak tersedia: `503` `Data lilin tidak tersedia.`.
+- **Kontrak:** `crates/bot-web/tests/ui_contract.rs` mendeserialisasi respons API nyata ke
+  `crates/bot-web-ui/src/types.rs`.
+- **Vendor:** Lightweight Charts 5.4.0 (Apache-2.0) dan Fira Sans 400/600 latin (SIL OFL 1.1), keduanya lokal
+  beserta berkas lisensinya. Logo atribusi bawaan grafik dimatikan (`attributionLogo: false`) karena
+  menyisipkan `<style>` yang diblokir CSP `style-src 'self'`; sebagai gantinya, di bawah setiap grafik ada teks
+  NOTICE dan tautan ke `https://www.tradingview.com/` (`pages::chart_credit`), sesuai syarat lisensinya.
+- **Grafik:** kedua tepi skala waktu dikunci (`fixLeftEdge`, `fixRightEdge`) supaya data selalu memenuhi lebar
+  grafik, juga saat `autoSize` baru mengetahui lebar kontainer setelah grafik dibuat.
+- UI tidak menampilkan angka sintetis; ekuitas saat ini dan kerugian harian belum dilaporkan API.
 
 ### Pengaman keamanan
 
@@ -121,10 +151,12 @@ TradingView Lightweight Charts (tanpa CDN). Target kompilasi Leptos WASM belum a
 - **Rate limiter login:** maksimal 5 kegagalan dalam jendela 15 menit (maks 1024 kunci; fail-closed
   bila kapasitas penuh oleh bucket yang seluruhnya terkunci dan memprioritaskan eviksi bucket yang belum
   terkunci). Pelanggaran mengembalikan `429 Too Many Requests` beserta header `Retry-After`.
-- **CSP & header keamanan:** `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`,
+- **CSP & header keamanan:** `default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`,
   `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`,
   `Permissions-Policy: camera=(), microphone=(), geolocation=()`, `Cache-Control: no-store` untuk
-  respons dinamis dan `no-cache` untuk `/static/*`.
+  respons dinamis dan `no-cache` untuk `/static/*` dan `/ui/*`. **Perubahan keamanan:** `'wasm-unsafe-eval'` pada
+  `script-src` diperlukan browser untuk mengompilasi WebAssembly; itu tidak mengizinkan eval JavaScript,
+  `'unsafe-inline'` dan `'unsafe-eval'` tetap tidak ada, dan sisa CSP tidak berubah.
 - **Batas request:** ukuran body maksimal `8 KiB` dan timeout `15 dtk` (`408 Request Timeout`).
 - **Loopback host check (anti DNS rebinding):** middleware `validate_loopback_host` (diaktifkan lewat
   `with_loopback_host_check(addr.ip().is_loopback() && !cookie_secure)` di `main.rs`) menolak header
@@ -140,12 +172,18 @@ TradingView Lightweight Charts (tanpa CDN). Target kompilasi Leptos WASM belum a
 | Endpoint | Autentikasi | Kode status & perilaku |
 | --- | --- | --- |
 | `GET /api/health` | Publik | `200` `{"ok": true}` |
-| `GET /login` | Publik | `200` halaman login HTML |
-| `GET /static/styles.css`, `login.js`, `dashboard.js`, `chart-adapter.js` | Publik | `200` aset statis tertanam |
+| `GET /login` | Publik | `200` shell UI (`app.html`) |
+| `GET /static/*` | Publik | `200` aset statis tertanam (`app.html`, `boot.js`, `styles.css`, vendor) |
+| `GET /ui/bot_web_ui.js`, `/ui/bot_web_ui_bg.wasm` | Publik | `200` dari `WEB_UI_DIR`; `404` bila belum dibangun |
 | `POST /api/login` | Publik | Wajib `Content-Type: application/json` (`415`), JSON valid (`400`); `200` + `Set-Cookie` + `csrf_token`; `401` kredensial salah; `429` + `Retry-After` rate limit; `500` gagal membuat sesi |
-| `GET /` | Sesi | `303 See Other` redirect ke `/login` saat belum login; `200` dashboard HTML saat sudah login |
+| `GET /` | Sesi | `303 See Other` redirect ke `/login` saat belum login; `200` shell UI saat sudah login |
+| `GET /api/candles` | Sesi | `200` lilin + EMA dari CSV; `400` param tidak valid; `401`; `503` data tidak tersedia |
 | `GET /api/status` | Sesi | `200` `{mode, symbol, timeframe, live_trading}`; `401` tanpa sesi valid |
-| `GET /api/state` | Sesi | `200` info sesi/CSRF, konfigurasi risiko & strategi, status/isi `risk_state`, `db_connected` (ping DB maks 500 dtk; gagal atau timeout = `false`); `401` tanpa sesi valid |
+| `GET /api/state` | Sesi | `200` info sesi/CSRF, konfigurasi risiko & strategi, status/isi `risk_state`, `db_connected` (ping DB maks 500 ms; gagal atau timeout = `false`); `401` tanpa sesi valid |
+| `GET /api/positions` | Sesi | `200` daftar posisi dari DB (`?open=true\|false&limit=N`); `400` param tidak valid; `401`; `503` DB tidak tersedia |
+| `GET /api/pnl` | Sesi | `200` ringkasan PnL mode aktif dari DB (tanpa parameter query); `400`; `401`; `503` DB tidak tersedia |
+| `GET /api/trades` | Sesi | `200` daftar order dari DB (`?limit=N`); `400`; `401`; `503` DB tidak tersedia |
+| `GET /api/audit` | Sesi | `200` log audit dari DB (`?limit=N`); `400`; `401`; `503` DB tidak tersedia |
 | `POST /api/kill` | Sesi + CSRF | Wajib `Content-Type: application/json` (`415`), `x-csrf-token` valid (`403`), `{"confirm":true}` (`400`). Set `killed = true` atomik via `lock_state_file_with_timeout` (5 dtk). Error: `401` belum login, `409` state belum ada (`Missing`), `422` non-reguler/symlink/korup (`Unsafe`/`Corrupt`), `503` kunci sibuk (`Busy`), `500` error I/O (`Io`) |
 | `POST /api/logout` | Sesi + CSRF | Wajib `Content-Type: application/json` (`415`), `x-csrf-token` valid (`403`), `401` tanpa sesi valid; `200` menghapus sesi dan cookie (`Max-Age=0`) |
 
@@ -161,6 +199,8 @@ non-loopback ketika `with_loopback_host_check` aktif, serta `408` saat melewati 
 | `WEB_ADDR` | `127.0.0.1:8080` | Alamat bind `host:port`; non-loopback butuh `WEB_ALLOW_NON_LOOPBACK=true` |
 | `WEB_ALLOW_NON_LOOPBACK` | `false` | Boolean ketat (`true`/`false`); selain itu startup ditolak |
 | `WEB_COOKIE_SECURE` | `false` | Boolean ketat (`true`/`false`); menambahkan atribut `Secure` pada cookie. Wajib `true` bila bind non-loopback |
+| `WEB_UI_DIR` | `target/bot-web-ui` | Folder hasil `scripts/build-web-ui.sh`; hanya `bot_web_ui.js` dan `bot_web_ui_bg.wasm` yang disajikan |
+| `DATABASE_URL` | *(opsional)* | Koneksi PostgreSQL untuk endpoint DB, audit kill switch, dan salinan state risiko; bila kosong dashboard tetap jalan |
 
 ## Pipeline ML v2 (`research/train_example.py`)
 

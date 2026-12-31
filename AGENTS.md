@@ -47,7 +47,7 @@ Jangan menyatakan selesai sebelum menjalankan pemeriksaan yang sesuai dan meliha
 - Laporan akhir singkat: apa yang berubah, hasil tes, dan risiko yang tersisa.
 <!-- setup-claude:selesai -->
 
-## Verifikasi tambahan (bot-engine, bot-agent)
+## Verifikasi tambahan (bot-engine, bot-agent, bot-web-ui)
 
 `bot-engine` dan `bot-agent` tidak masuk `default-members`, jadi perintah workspace di atas tidak mencakupnya:
 
@@ -56,6 +56,14 @@ cargo clippy -p bot-engine --all-targets -- -D warnings  # Lint bot-engine
 cargo test -p bot-engine                                 # Tes bot-engine
 cargo clippy -p bot-agent --all-targets -- -D warnings   # Lint bot-agent (bergantung pada bot-engine)
 cargo test -p bot-agent                                  # Tes bot-agent
+```
+
+`bot-web-ui` juga di luar `default-members` (target WASM):
+
+```bash
+cargo clippy -p bot-web-ui --target wasm32-unknown-unknown -- -D warnings  # Lint bot-web-ui (WASM)
+cargo test -p bot-web-ui                                                   # Tes logika murni bot-web-ui
+bash scripts/build-web-ui.sh                                               # Bangun UI ke target/bot-web-ui
 ```
 
 Tes `bot-db` yang butuh PostgreSQL di-`#[ignore]`; jalankan hanya setelah DB siap (oleh pemilik):
