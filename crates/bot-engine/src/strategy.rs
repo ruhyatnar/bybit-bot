@@ -11,7 +11,8 @@ use bot_core::{
     risk::{Decision, RiskGuard, RiskState},
 };
 use bot_notify::{Event, Notifier};
-use nautilus_common::actor::DataActor;
+use nautilus_common::{actor::DataActor, timer::TimeEvent};
+use nautilus_core::DurationNanos;
 use nautilus_indicators::{
     average::ema::ExponentialMovingAverage,
     indicator::{Indicator, MovingAverage},
@@ -20,7 +21,10 @@ use nautilus_model::{
     accounts::Account,
     data::{Bar, BarType},
     enums::{OrderSide, OrderType},
-    events::{OrderDenied, OrderFilled, OrderRejected, OrderSubmitted, PositionClosed},
+    events::{
+        OrderAccepted, OrderCanceled, OrderDenied, OrderExpired, OrderFilled, OrderRejected,
+        OrderSubmitted, PositionClosed,
+    },
     identifiers::{ClientOrderId, InstrumentId, StrategyId},
     orders::Order,
     types::{Currency, Price, Quantity},
@@ -37,6 +41,55 @@ const MIN_QTY: f64 = 0.000_001;
 const STRATEGY_ID: &str = "EMA_RISK-001";
 /// Batas percobaan menutup posisi setelah order jual ditolak, per bar.
 const MAX_CLOSE_RETRIES: u8 = 3;
+/// Stop-loss harus berstatus `Accepted` di bursa sebelum batas ini, kalau tidak posisi ditutup.
+pub const STOP_CONFIRM_TIMEOUT_NS: u64 = 10 * NANOS_PER_SEC;
+/// Interval pengecekan selama menunggu konfirmasi stop. Menggunakan timer 1 detik (bukan satu
+/// alert 10 detik) memastikan backtest berlatensi <10 dtk sempat menyelesaikan antrean venue
+/// sebelum batas 10 detik diperiksa, sementara di live langsung dibatalkan saat `Accepted`.
+const STOP_CONFIRM_POLL_NS: u64 = NANOS_PER_SEC;
+const STOP_CONFIRM_ALERT: &str = "stop_confirm";
+
+/// Siklus hidup stop-loss setelah entry terisi. Keluar yang disengaja (`flatten`, exit, stop
+/// terisi, posisi tertutup) selalu kembali ke `None` sebelum bursa membatalkan stop, sehingga
+/// pembatalan itu tidak dianggap alarm.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum StopState {
+    #[default]
+    None,
+    /// Sudah dikirim, menunggu `OrderAccepted` sebelum `deadline_ns` (timer `stop_confirm` aktif).
+    Submitted { id: ClientOrderId, deadline_ns: u64 },
+    /// Terkonfirmasi aktif di bursa.
+    Active(ClientOrderId),
+}
+
+impl StopState {
+    /// True bila `id` adalah stop yang ditunggu; status menjadi `Active`.
+    pub fn on_accepted(&mut self, id: &ClientOrderId) -> bool {
+        if matches!(self, Self::Submitted { id: s, .. } if s == id) {
+            *self = Self::Active(*id);
+            return true;
+        }
+        false
+    }
+
+    pub fn is_submitted(&self) -> bool {
+        matches!(self, Self::Submitted { .. })
+    }
+
+    pub fn is_tracking(&self, id: &ClientOrderId) -> bool {
+        matches!(self, Self::Submitted { id: s, .. } | Self::Active(s) if s == id)
+    }
+
+    /// True bila waktu sudah melewati `deadline_ns`, stop belum terkonfirmasi, dan posisi terbuka.
+    pub fn timed_out(&self, now_ns: u64, in_position: bool) -> bool {
+        in_position && matches!(self, Self::Submitted { deadline_ns, .. } if now_ns >= *deadline_ns)
+    }
+
+    /// True bila stop yang dilacak dibatalkan/kedaluwarsa saat posisi masih terbuka.
+    pub fn lost(&self, id: &ClientOrderId, in_position: bool) -> bool {
+        in_position && self.is_tracking(id)
+    }
+}
 
 pub fn stop_price(entry: f64, stop_loss_pct: f64) -> f64 {
     entry * (1.0 - stop_loss_pct)
@@ -518,6 +571,7 @@ pub struct EmaRiskStrategy {
     quote: Currency,
     logic: EmaRiskLogic,
     pending_stop: Option<f64>,
+    stop_state: StopState,
     close_retries: u8,
     journal: Rc<RefCell<Journal>>,
     metrics: Arc<Metrics>,
@@ -552,6 +606,7 @@ impl EmaRiskStrategy {
             quote,
             logic: EmaRiskLogic::new(risk, cfg),
             pending_stop: None,
+            stop_state: StopState::None,
             close_retries: 0,
             journal,
             metrics: Arc::default(),
@@ -631,7 +686,15 @@ impl EmaRiskStrategy {
     /// Order ditolak bursa atau adapter. Stop atau close yang gagal berarti posisi bisa
     /// tanpa perlindungan, jadi posisi ditutup (dengan batas percobaan per bar).
     fn on_order_failed(&mut self, id: ClientOrderId, reason: &str) {
-        let side = self.cache().order(&id).map(|o| o.order_side());
+        let (side, order_type) = self.cache().order(&id).map_or((None, None), |o| {
+            (Some(o.order_side()), Some(o.order_type()))
+        });
+        // Stop lama yang baru ditolak setelah `flatten()` sudah berjalan (mis. pasca timeout
+        // konfirmasi 10 detik) tidak boleh memicu order jual penutup kedua.
+        if order_type == Some(OrderType::StopMarket) && !self.stop_state.is_tracking(&id) {
+            log::warn!("stop lama {id} gagal ({reason}) saat sudah tidak dilacak; abaikan");
+            return;
+        }
         match failed_order_response(side, self.close_retries) {
             FailResponse::DropPendingStop => {
                 log::warn!("order beli {id} gagal: {reason}");
@@ -658,8 +721,35 @@ impl EmaRiskStrategy {
         }
     }
 
+    /// Lepas pelacakan stop dan batalkan timer konfirmasi.
+    fn clear_stop(&mut self) {
+        // Timer hanya hidup selama `Submitted`; selain itu tidak perlu menyentuh clock.
+        if self.stop_state.is_submitted() {
+            self.clock().cancel_timer(STOP_CONFIRM_ALERT);
+        }
+        self.stop_state = StopState::None;
+    }
+
+    /// Stop tidak terkonfirmasi atau hilang: posisi tanpa perlindungan ditutup segera.
+    fn stop_guard_tripped(&mut self, why: &str) {
+        log::error!("stop-loss: {why}; posisi ditutup");
+        self.note_error("stop-loss", &format!("{why}; posisi ditutup"));
+        if let Err(e) = self.flatten() {
+            log::error!("gagal menutup posisi: {e}");
+            self.note_error("tutup posisi", &e.to_string());
+        }
+    }
+
+    fn stop_lost(&mut self, id: &ClientOrderId, how: &str) {
+        let in_position = !self.portfolio().is_net_flat(&self.instrument_id);
+        if self.stop_state.lost(id, in_position) {
+            self.stop_guard_tripped(&format!("stop {id} {how} saat posisi terbuka"));
+        }
+    }
+
     fn flatten(&mut self) -> anyhow::Result<()> {
         self.pending_stop = None;
+        self.clear_stop();
         self.cancel_all_orders(self.instrument_id, None, None, true, None)?;
         self.close_all_positions(self.instrument_id, None, None, None, None, None, None, None)
     }
@@ -681,6 +771,7 @@ nautilus_strategy!(EmaRiskStrategy, {
         self.notify_order(event.order_side, qty, Some(px), "terisi");
         if event.order_type == OrderType::StopMarket {
             self.journal.borrow_mut().stop_fills += 1;
+            self.clear_stop();
             return;
         }
         if event.order_side != OrderSide::Buy {
@@ -720,18 +811,48 @@ nautilus_strategy!(EmaRiskStrategy, {
             None,
             None,
         );
+        // Status dan timer disiapkan sebelum kirim: `Accepted` bisa tiba saat `submit_order`.
+        self.clear_stop();
+        let deadline_ns = self.clock().timestamp_ns().as_u64() + STOP_CONFIRM_TIMEOUT_NS;
+        self.stop_state = StopState::Submitted {
+            id: order.client_order_id(),
+            deadline_ns,
+        };
+        let timer = self.clock().set_timer_ns(
+            STOP_CONFIRM_ALERT,
+            DurationNanos::new(STOP_CONFIRM_POLL_NS),
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        if let Err(e) = timer {
+            self.stop_guard_tripped(&format!("timer konfirmasi gagal dipasang: {e}"));
+            return;
+        }
         if let Err(e) = self.submit_order(order, None, None, None) {
             // Posisi tanpa stop tidak boleh dibiarkan: tutup segera.
-            log::error!("gagal memasang stop-loss: {e}; posisi ditutup");
-            self.note_error("stop-loss", &format!("gagal dipasang: {e}; posisi ditutup"));
-            if let Err(e) = self.flatten() {
-                log::error!("gagal menutup posisi: {e}");
-                self.note_error("tutup posisi", &e.to_string());
-            }
+            self.stop_guard_tripped(&format!("gagal dipasang: {e}"));
         }
     }
 
+    fn on_order_accepted(&mut self, event: OrderAccepted) {
+        if self.stop_state.on_accepted(&event.client_order_id) {
+            self.clock().cancel_timer(STOP_CONFIRM_ALERT);
+        }
+    }
+
+    fn on_order_canceled(&mut self, event: &OrderCanceled) {
+        self.stop_lost(&event.client_order_id, "dibatalkan");
+    }
+
+    fn on_order_expired(&mut self, event: OrderExpired) {
+        self.stop_lost(&event.client_order_id, "kedaluwarsa");
+    }
+
     fn on_position_closed(&mut self, _event: PositionClosed) {
+        self.clear_stop();
         self.journal.borrow_mut().record_close();
     }
 
@@ -776,7 +897,23 @@ impl DataActor for EmaRiskStrategy {
     }
 
     fn on_stop(&mut self) -> anyhow::Result<()> {
+        self.clear_stop();
         self.unsubscribe_bars(self.bar_type, None, None);
+        Ok(())
+    }
+
+    fn on_time_event(&mut self, event: &TimeEvent) -> anyhow::Result<()> {
+        if event.name.as_str() == STOP_CONFIRM_ALERT {
+            let in_position = !self.portfolio().is_net_flat(&self.instrument_id);
+            if !in_position || !self.stop_state.is_submitted() {
+                self.clear_stop();
+            } else if self
+                .stop_state
+                .timed_out(event.ts_event.as_u64(), in_position)
+            {
+                self.stop_guard_tripped("stop belum terkonfirmasi bursa dalam 10 detik");
+            }
+        }
         Ok(())
     }
 
@@ -854,6 +991,7 @@ impl DataActor for EmaRiskStrategy {
         logic.state_write_blocked = was_blocked;
         self.logic = logic;
         self.pending_stop = None;
+        self.clear_stop();
         Ok(())
     }
 }
@@ -1636,5 +1774,68 @@ mod tests {
         assert!(!hold_logic.state_write_blocked);
 
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    fn oid(s: &str) -> ClientOrderId {
+        ClientOrderId::from(s)
+    }
+
+    #[test]
+    fn stop_timeout_is_10_seconds() {
+        assert_eq!(STOP_CONFIRM_TIMEOUT_NS, 10_000_000_000);
+    }
+
+    #[test]
+    fn stop_accepted_becomes_active_and_never_times_out() {
+        let mut s = StopState::Submitted {
+            id: oid("S-1"),
+            deadline_ns: STOP_CONFIRM_TIMEOUT_NS,
+        };
+        assert!(!s.on_accepted(&oid("BUY-1")), "order lain bukan konfirmasi");
+        assert!(s.is_submitted());
+        assert!(s.on_accepted(&oid("S-1")));
+        assert_eq!(s, StopState::Active(oid("S-1")));
+        assert!(
+            !s.timed_out(STOP_CONFIRM_TIMEOUT_NS + 1, true),
+            "stop aktif tidak boleh memicu timeout"
+        );
+    }
+
+    #[test]
+    fn stop_unconfirmed_times_out_only_at_deadline_while_in_position() {
+        let s = StopState::Submitted {
+            id: oid("S-1"),
+            deadline_ns: STOP_CONFIRM_TIMEOUT_NS,
+        };
+        assert!(
+            !s.timed_out(STOP_CONFIRM_TIMEOUT_NS - 1, true),
+            "belum mencapai batas 10 detik"
+        );
+        assert!(s.timed_out(STOP_CONFIRM_TIMEOUT_NS, true));
+        assert!(s.timed_out(STOP_CONFIRM_TIMEOUT_NS + 1, true));
+        assert!(
+            !s.timed_out(STOP_CONFIRM_TIMEOUT_NS, false),
+            "posisi sudah flat: tanpa alarm"
+        );
+        assert!(!StopState::None.timed_out(STOP_CONFIRM_TIMEOUT_NS, true));
+    }
+
+    #[test]
+    fn stop_cancel_or_expire_trips_only_for_tracked_stop_in_position() {
+        for s in [
+            StopState::Submitted {
+                id: oid("S-1"),
+                deadline_ns: STOP_CONFIRM_TIMEOUT_NS,
+            },
+            StopState::Active(oid("S-1")),
+        ] {
+            assert!(s.lost(&oid("S-1"), true));
+            assert!(!s.lost(&oid("S-1"), false), "posisi flat: tanpa alarm");
+            assert!(!s.lost(&oid("OTHER"), true), "order lain diabaikan");
+        }
+        assert!(
+            !StopState::None.lost(&oid("S-1"), true),
+            "setelah exit/flatten (state None) pembatalan stop bukan alarm"
+        );
     }
 }

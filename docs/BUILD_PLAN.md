@@ -18,7 +18,7 @@ tetap merujuk tinjauan 30 Des 2026 terhadap `ruhyatnar/bybit-bot.py` (`23ee54c`)
 - **Dua risiko yang baru terlihat dari kode adapter `nautilus-bybit` 0.71.0** (belum dicoba di Bybit): stop-loss
   spot belum tentu tergantung di bursa (2A.1), dan setelah restart di demo bot bisa mengira tidak punya posisi
   (2A.2).
-- **Keputusan yang ditunggu:** lihat "Keputusan yang menunggu pemilik" di akhir dokumen.
+- **Keputusan yang ditunggu:** hanya klarifikasi tarif pajak jual (2A.6); lihat "Keputusan pemilik (31 Des 2026)" di akhir dokumen.
 - **Fase 1:** kode selesai (termasuk perbaikan `bot_capital_matches` fail-closed, penolakan pasangan
   `bot_capital`/`account_baseline` timpang di `check_saved_state`, `lock_state_file_with_timeout`, dan
   `Action::Flatten` fail-closed), semua tes hijau (`bot-core` 30, `bot-web` 21 integrasi, `bot-engine`
@@ -168,6 +168,23 @@ Kerjakan berurutan. Semua butir masuk baris "Berisiko" di `AGENTS.md`: tes yang 
     (c) bila stop aktif tidak terlihat di bursa dalam 10 detik, posisi ditutup dan error terkirim.
   - Bila gagal: jangan lanjut ke demo. Pilihannya memperbaiki adapter (`StopOrder` atau `tpslOrder`) atau menjaga
     stop dari engine seperti versi Python, dengan akibat stop tidak jalan saat bot mati.
+  - Audit kode `nautilus-bybit` 0.71.0 (31 Des 2026, hanya baca kode, belum ada order ke Bybit):
+    - Di `BybitEnvironment::Demo`, `execution.rs::submit_order` memakai REST `BybitHttpClient::submit_order`; di
+      mainnet lewat WebSocket. Lulus di demo belum membuktikan jalur live.
+    - `http/client.rs::submit_order` memetakan `StopMarket` ke `Market` + `is_stop_order = true` dengan
+      `trigger_price` dan `trigger_direction` (`FallsTo` untuk Sell), serta `reduce_only` bila diminta, tetapi tidak
+      pernah mengisi `order_filter` walau field itu ada di `BybitBatchPlaceOrderEntry`.
+    - `query_order_by_id` memanggil `/v5/order/realtime` dengan `category=spot` tanpa `order_filter` (bawaan
+      `Order`, bukan `StopOrder`). Pencarian setelah submit bisa kosong untuk order kondisional spot (dicatat
+      sebagai peringatan menunggu rekonsiliasi), sedangkan stream WS privat dan `order_filters(Spot)` (`None` dan
+      `Some(StopOrder)`) melihatnya.
+  - Persiapan kode (31 Des 2026, belum dicentang, menunggu uji demo oleh pemilik): penjaga konfirmasi stop
+    10 detik (timer 1 detik hingga deadline, pengaman flatten ganda untuk stop lama, dan deteksi
+    cancel/expire di luar rencana) di `crates/bot-engine/src/strategy.rs` beserta tes integrasi
+    `crates/bot-engine/tests/stop_guard.rs` (6 tes lulus) dan alat uji demo
+    `crates/bot-engine/examples/probe_demo_stop.rs` (9 tes lulus; bawaan `--dry-run`, menolak mode selain
+    `demo`, mengambil `tickSize` instrumen asli dari Bybit Demo). Kotak 2A.1 tetap `[ ]` sampai pemilik
+    menjalankan probe di Bybit Demo dan (a), (b), (c) terbukti.
 - [ ] **2A.2 Kenali dan lindungi posisi setelah restart.**
   - Mengapa: adapter tidak melaporkan posisi spot saat start. Di demo riwayat order juga selalu ditandai tidak
     lengkap, sehingga fill lama hanya memperbarui order dan tidak membentuk posisi. Bot lalu menganggap dirinya
@@ -217,7 +234,34 @@ Kerjakan berurutan. Semua butir masuk baris "Berisiko" di `AGENTS.md`: tes yang 
 - [ ] **2A.7 Rem entry.** Hanya menahan pembelian baru, tidak pernah menahan penjualan.
   - Mengapa: batas harian dan total baru bekerja setelah rugi besar. Nilai yang disetujui untuk versi Python: jeda
     1 bar setelah keluar; 2 stop dalam 24 bar mengunci 12 bar; drawdown 5% dalam 72 bar (minimal 3 trade) mengunci
-    24 bar. Untuk Rust nilainya menunggu pemilik.
+    24 bar.
+  - Keputusan (31 Des 2026): pemilik mengikuti rekomendasi riset di bawah. **Nilai Rust awal = nilai Python di
+    atas**, dibuat bisa diatur lewat config dan tidak di-tuning ke data ini.
+  - Riset empiris (31 Des 2026, skrip sementara di luar repo, sudah dihapus): `data/BTCUSDT_1h.csv`, EMA 20/50,
+    stop 2% dari harga masuk, risiko 0,5%, batas harian 2%, kill switch 10%, biaya 0,1% per order, sinyal dan
+    isi di close bar. Baseline sedikit berbeda dari laporan Nautilus di Fase 1 (103 vs 104 trade, `-1005.71` vs
+    `-1002.60` USDT) karena model isi disederhanakan. Pajak 1% hanya dihitung di akuntansi; ukuran posisi belum
+    memperhitungkannya (itu bagian 2A.6).
+  - Dengan kill switch 10% (perilaku sebenarnya), pajak 0%: baseline 103 trade, win rate 19,4%, 21 stop, PnL
+    `-1005.71`, max DD 12,03%, biaya `443.66`, kill `2026-02-15`. Default Python 99 trade, 19,2%, 21 stop,
+    `-1004.03`, DD 12,01%, biaya `427.67`, kill `2026-02-20`. Ketat (jeda 3 bar; 2 stop/48 bar kunci 24; DD 4%/72
+    kunci 48) 97 trade, 23 stop, `-1008.05`, kill `2026-03-09`. Longgar (jeda 0; 3 stop/24 kunci 6; DD 7%/72 kunci
+    12) identik baseline. Pajak 1%: baseline 26 trade, 11,5%, 10 stop, PnL `-1027.02`, DD 11,43%, biaya
+    `112.16`, pajak `559.02`, kill `2025-03-27`; default Python 25 trade, `-1017.84`, biaya `108.05`, pajak
+    `538.38`, kill `2025-03-27`; ketat sama dengan default Python; longgar sama dengan baseline.
+  - Tanpa kill switch (hanya untuk melihat nilai rem; seluruh 2 tahun), pajak 0%: baseline 172 trade, 37 stop,
+    `-1380.95`, DD 15,70%; default Python 164 trade, 36 stop, `-1373.65`, DD 15,62%; ketat 157 trade, `-1238.08`,
+    DD 14,30%; longgar sama dengan baseline; hanya kunci beruntun stop `-1464.74`, DD 16,52% (lebih buruk).
+    Pajak 1%: baseline `-4170.01` (DD 42,46%, pajak `3015.94`), default Python `-4057.72`, ketat `-3867.98`.
+  - Kesimpulan jujur: rem hanya menggeser hasil beberapa persen dari kerugian (paling banyak sekitar 140 USDT
+    dari 10.000 dalam 2 tahun) dan tidak membuat EMA 20/50 profitabel; kill switch tetap pelindung utama dan
+    menyala sebelum rem sempat berarti. Yang bekerja nyata hanya jeda 1 bar (memblokir 5 entry dalam simulasi
+    2 tahun) dan penghematan biaya dari trade yang dilewati. Rem drawdown 5%/72 bar tidak pernah
+    aktif pada risiko 0,5% (tiga trade rugi sekitar 1,5%); pada ambang uji 1,5% ia aktif tetapi hasilnya hampir
+    sama. Varian ketat tampak terbaik hanya pada satu sel data dan tidak dipilih, karena itu bisa kebetulan
+    (sampel kecil: 4 kunci) dan dipilih setelah melihat hasil. Nilai default Python dipertahankan sebagai
+    asuransi murah terhadap rentetan stop di pasar bergelombang, bukan sebagai sumber keuntungan; evaluasi ulang
+    memakai data demo, bukan data historis ini.
   - File: modul baru di `crates/bot-core/src/`, dipanggil sebelum `RiskGuard::check_entry`; riwayat keluar yang
     dibutuhkan ikut disimpan agar kunci bertahan saat restart.
   - Lulus bila: tiap rem punya tes tepat di batas dan satu bar setelah kunci habis; alasan penolakan tercatat; sinyal
@@ -251,6 +295,10 @@ Kerjakan berurutan. Semua butir masuk baris "Berisiko" di `AGENTS.md`: tes yang 
   - Lulus bila: engine dimatikan paksa saat memegang posisi, peringatan datang paling lama 3 menit, layanan menyala
     sendiri, dan satu cadangan berhasil dipulihkan ke DB uji.
   - Batas: pengawas di mesin yang sama tidak bisa memberi kabar bila mesinnya mati.
+  - Host (keputusan 31 Des 2026): engine dikembangkan dan dijalankan di mesin lokal ini, bukan di VPS 1,9 GB.
+    Terverifikasi: Linux CachyOS `7.4.0-6-cachyos` x86_64, AMD Ryzen 7 170 (8 inti/16 thread), RAM 14 GiB + swap
+    14 GiB (sekitar 8,4 GiB tersedia), NVMe 220G (102G bebas), systemd 263, Docker 29.10.2 dengan `postgres:17`,
+    `prometheus:v3.5.0`, dan `grafana:12.4.0` sudah berjalan, `chrony` sinkron (selisih sekitar 0,02 ms).
 - [ ] **2B.4 `docs/OPERASI.md`.** Cara memasang, memeriksa, menutup posisi manual saat bot mati, memulihkan cadangan, dan
       menyalakan bot lagi setelah kill switch. Sekarang mematikan kill switch berarti menghapus file state, yang juga
       menghapus modal awal; sediakan perintah khusus pemilik yang mencatat titik awal barunya.
@@ -259,6 +307,8 @@ Kerjakan berurutan. Semua butir masuk baris "Berisiko" di `AGENTS.md`: tes yang 
       dan uji "tidak ada order ganda" menjadi tidak sah. Ekuitas menghitung semua USDT dan BTC di akun, jadi BTC bawaan
       akun demo ikut menggerakkan batas rugi.
   - Lulus bila: hanya satu bot memakai kunci itu, dan saldo BTC nol sebelum start pertama.
+  - Keputusan 31 Des 2026: kunci demo bot Rust terpisah dari kunci VPS bot Python, dan bot Rust berjalan di mesin
+    lokal (spesifikasi di 2B.3).
 
 ### Syarat lulus Fase 2
 
@@ -335,13 +385,18 @@ Kerjakan berurutan. Semua butir masuk baris "Berisiko" di `AGENTS.md`: tes yang 
 | Skor LightGBM bayangan | Belum ada model yang layak; versi Python juga menundanya |
 | Stop yang dijaga dari proses bot | Hanya cadangan bila 2A.1 gagal. Di Python posisi VVV rugi 6,1% karena bot mati saat harga melewati stop |
 
-## Keputusan yang menunggu pemilik
+## Keputusan pemilik (31 Des 2026)
 
-1. **Tarif pajak jual (2A.6):** 1% atau 0,21%? Dokumen versi Python menyebut keduanya dan menyarankan konfirmasi ke
-   konsultan pajak. Usulan: pakai 1% sampai ada jawaban.
-2. **Nilai rem entry (2A.7):** pakai nilai yang sama dengan versi Python, atau angka lain?
-3. **Tempat bot Rust berjalan (2B.3, 2B.5):** VPS yang sama dengan bot Python atau mesin lain? VPS itu punya RAM 1,9 GB
-   dan pernah crash 29 Des 2026; PostgreSQL, Prometheus, dan Grafana menambah beban. Kunci demo harus terpisah selama
-   bot Python masih jalan.
-4. **Telegram:** wajib sebelum hitungan 4 minggu? Tanpa itu, peringatan pengawas hanya masuk log.
-5. **Hitungan 4 minggu:** apakah diulang bila kill switch menyala atau ada restart terencana?
+1. **Akun dan tarif (2A.6):** akun Bybit Regular User. Biaya bursa spot terverifikasi dari halaman resmi Bybit
+   pada 31 Des 2026: maker 0,10% dan taker 0,10% (0,075% hanya dengan diskon biaya MNT), sama dengan
+   `fee_rate = 0.001` di `config/bot.example.toml`. Futures Regular (maker 0,02%, taker 0,055%) dicatat sebagai
+   pelengkap; bot hanya spot. Biaya bursa ini terpisah dari pajak jual PPh 22 atas bursa kripto asing yang tidak
+   terdaftar (PMK 50/2025: 1%, dibanding 0,21% di bursa dalam negeri); Bybit tidak memotongnya. **Masih terbuka:**
+   pemilik mengonfirmasi tarif pajak ke konsultan pajak; sementara itu `sell_tax_rate` bawaan 1%.
+2. **Rem entry (2A.7):** pemilik mengikuti rekomendasi riset (nilai Python, dapat diatur lewat config; lihat 2A.7).
+3. **Tempat berjalan (2B.3, 2B.5):** dikembangkan dan dijalankan di mesin lokal dengan kunci demo Bybit terpisah
+   dari VPS bot Python.
+4. **Telegram:** tidak wajib sekarang; dikerjakan paling akhir setelah semuanya siap. Sampai itu, peringatan
+   pengawas hanya masuk log.
+5. **Hitungan 4 minggu:** aturan mengulang hitungan (kill switch menyala atau restart terencana) diabaikan;
+   hitungan tidak diulang karena kedua kejadian itu.
