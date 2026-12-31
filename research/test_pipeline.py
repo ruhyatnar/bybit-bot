@@ -82,23 +82,23 @@ def test_parse_threshold_and_breakeven_and_selection():
         with pytest.raises(ValueError):
             t.parse_threshold(bad)
 
-    # Kemenangan bersih +0.01 dan kekalahan bersih -0.01 -> impas di 0.50.
+    # Kemenangan bersih +0.01 dan kekalahan bersih -0.01 -> impas di 0.50 (tanpa pajak jual).
     fwd = np.array([0.012, -0.008] * 50, dtype=np.float64)
-    assert np.isclose(t.breakeven_probability(fwd, fee=0.001), 0.50)
+    assert np.isclose(t.breakeven_probability(fwd, fee=0.001, sell_tax=0.0), 0.50)
 
     # Edge positif di atas break-even -> threshold dipilih >= ceil(p_be * 100)/100.
     n = 200
     probs = np.linspace(0.30, 0.80, n)
     fwd_edge = np.where(probs > 0.62, 0.015, -0.005)
     close = np.full(n, 100.0)
-    sel = t.select_threshold_from_oof(probs, fwd_edge, close, fee=0.001, horizon=4, min_trades=5)
+    sel = t.select_threshold_from_oof(probs, fwd_edge, close, fee=0.001, sell_tax=0.0, horizon=4, min_trades=5)
     assert not sel["abstained"]
     assert sel["threshold"] >= math.ceil(sel["p_be"] * 100.0) / 100.0
     assert sel["best_candidate_pnl"] > 0.0
 
     # Tanpa edge pasca-biaya -> abstain (threshold = 1.0).
     fwd_neg = np.full(n, -0.001)
-    abstain = t.select_threshold_from_oof(probs, fwd_neg, close, fee=0.001, horizon=4, min_trades=5)
+    abstain = t.select_threshold_from_oof(probs, fwd_neg, close, fee=0.001, sell_tax=0.0, horizon=4, min_trades=5)
     assert abstain["abstained"]
     assert abstain["threshold"] == 1.0
     assert abstain["best_candidate_pnl"] <= 0.0
@@ -107,7 +107,7 @@ def test_parse_threshold_and_breakeven_and_selection():
     probs_tie = np.array([0.55] * 20 + [0.65] * 20, dtype=np.float64)
     fwd_tie = np.array([0.002] * 20 + [0.02] * 20, dtype=np.float64)
     tie = t.select_threshold_from_oof(
-        probs_tie, fwd_tie, np.full(40, 100.0), fee=0.001, horizon=1, min_prob=0.50, min_trades=5
+        probs_tie, fwd_tie, np.full(40, 100.0), fee=0.001, sell_tax=0.0, horizon=1, min_prob=0.50, min_trades=5
     )
     assert not tie["abstained"]
     assert tie["threshold"] == 0.64
@@ -164,7 +164,7 @@ def test_evaluate_fold_post_fee_and_non_overlapping():
     probs = np.array([0.8, 0.9, 0.9, 0.9, 0.8, 0.2, 0.1, 0.1], dtype=np.float64)
     fwd_ret = np.array([0.02, 0.50, 0.50, 0.50, -0.01, 0.0, 0.0, 0.0], dtype=np.float64)
     close = np.array([100.0, 102.0, 101.0, 103.0, 104.0, 103.0, 105.0, 110.0], dtype=np.float64)
-    m = t.evaluate_fold(probs, fwd_ret, close, threshold=0.55, fee=0.001, horizon=4)
+    m = t.evaluate_fold(probs, fwd_ret, close, threshold=0.55, fee=0.001, sell_tax=0.0, horizon=4)
     # Entry hanya di indeks 0 dan 4 (bar 1..3 sedang menahan posisi).
     r0 = 0.02 - 0.002
     r1 = -0.01 - 0.002
@@ -256,6 +256,9 @@ def test_main_locks_holdout_by_default(tmp_path: Path, capsys: pytest.CaptureFix
     assert meta_path.exists()
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
     assert meta["holdout_locked"] is True
+    assert meta["sell_tax"] == t.SELL_TAX
+    assert "sell_tax=0.0100" in stdout
+    assert "pajak jual=1.00%" in stdout
     assert out.exists() is meta["exported"]
     if not meta["exported"]:
         assert "ekspor ONNX dilewati" in stdout
@@ -275,6 +278,7 @@ def test_main_locks_holdout_by_default(tmp_path: Path, capsys: pytest.CaptureFix
     assert base_meta["final_threshold"] == 0.55
     assert base_meta["final_threshold_abstained"] is False
     assert base_meta["cv_all_abstained"] is False
+    assert base_meta["sell_tax"] == t.SELL_TAX
     proto_base = onnx.load(str(out_base))
     assert proto_base.graph.input[0].type.tensor_type.shape.dim[1].dim_value == 6
 
@@ -364,6 +368,7 @@ def test_main_abstain_export_and_strict_meta(
     assert meta["cv_all_abstained"] is cv_abstained
     assert meta["final_threshold_abstained"] is final_abstained
     assert meta["final_threshold"] == (1.0 if final_abstained else 0.62)
+    assert meta["sell_tax"] == t.SELL_TAX
     assert meta["holdout_locked"] is False
     assert out.exists() is expected_exported
     if cv_abstained and final_abstained:
@@ -375,3 +380,147 @@ def test_main_abstain_export_and_strict_meta(
     assert expected_thr_label in stdout
     if final_abstained:
         assert "trades 0, WR n/a" in stdout
+
+
+def test_sell_tax_hurdle_breakeven_and_returns():
+    n = 112
+    close = np.full(n, 100.0, dtype=np.float64)
+    # Indeks 100..103 melihat close[104..107] (HORIZON=4).
+    close[104] = 100.19  # fwd_ret = +0.0019
+    close[105] = 100.21  # fwd_ret = +0.0021
+    close[106] = 101.19  # fwd_ret = +0.0119
+    close[107] = 101.21  # fwd_ret = +0.0121
+    raw = pl.DataFrame({
+        "ts": np.arange(n) * 3_600_000,
+        "open": close,
+        "high": close,
+        "low": close,
+        "close": close,
+        "volume": np.full(n, 5.0),
+    })
+    probe_ts = [i * 3_600_000 for i in (100, 101, 102, 103)]
+
+    f_zero = t.features(raw, fee=0.001, sell_tax=0.0).filter(pl.col("ts").is_in(probe_ts))
+    f_tax = t.features(raw, fee=0.001, sell_tax=0.01).filter(pl.col("ts").is_in(probe_ts))
+    f_default = t.features(raw).filter(pl.col("ts").is_in(probe_ts))
+    assert t.SELL_TAX == 0.01
+    assert f_zero["label"].to_list() == [0, 1, 1, 1]
+    assert f_tax["label"].to_list() == [0, 0, 0, 1]
+    assert f_default["label"].to_list() == [0, 0, 0, 1]
+
+    hold_zero = t.holdout_features(raw, 100, fee=0.001, sell_tax=0.0).filter(pl.col("ts").is_in(probe_ts))
+    hold_tax = t.holdout_features(raw, 100, fee=0.001, sell_tax=0.01).filter(pl.col("ts").is_in(probe_ts))
+    assert hold_zero["label"].to_list() == [0, 1, 1, 1]
+    assert hold_tax["label"].to_list() == [0, 0, 0, 1]
+
+    # Tanpa pajak (biaya 0.002): menang +0.020, kalah -0.010 -> p_be = 1/3.
+    # Dengan pajak 1% (biaya 0.012): menang +0.010, kalah -0.020 -> p_be = 2/3.
+    fwd = np.array([0.022, -0.008] * 50, dtype=np.float64)
+    p_be_zero = t.breakeven_probability(fwd, fee=0.001, sell_tax=0.0)
+    p_be_tax = t.breakeven_probability(fwd, fee=0.001, sell_tax=0.01)
+    assert np.isclose(p_be_zero, 1.0 / 3.0)
+    assert np.isclose(p_be_tax, 2.0 / 3.0)
+    assert p_be_tax > p_be_zero
+
+    probs = np.array([0.8, 0.9, 0.9, 0.9, 0.8, 0.2, 0.1, 0.1], dtype=np.float64)
+    fwd_ret = np.array([0.02, 0.50, 0.50, 0.50, -0.01, 0.0, 0.0, 0.0], dtype=np.float64)
+    close_eval = np.array([100.0, 102.0, 101.0, 103.0, 104.0, 103.0, 105.0, 110.0], dtype=np.float64)
+    m_zero = t.evaluate_fold(probs, fwd_ret, close_eval, threshold=0.55, fee=0.001, sell_tax=0.0, horizon=4)
+    m_tax = t.evaluate_fold(probs, fwd_ret, close_eval, threshold=0.55, fee=0.001, sell_tax=0.01, horizon=4)
+    r0_tax = 0.02 - 0.012
+    r1_tax = -0.01 - 0.012
+    assert m_tax["trades"] == 2
+    assert m_tax["wins"] == 1
+    assert np.isclose(m_tax["pnl_sum"], r0_tax + r1_tax)
+    assert np.isclose(m_tax["net_return"], (1.0 + r0_tax) * (1.0 + r1_tax) - 1.0)
+    assert np.isclose(m_tax["max_drawdown"], -r1_tax)
+    assert np.isclose(m_tax["bh_net_return"], 110.0 / 100.0 - 1.0 - 0.012)
+    assert m_tax["pnl_sum"] < m_zero["pnl_sum"]
+    assert m_tax["net_return"] < m_zero["net_return"]
+    assert m_tax["bh_net_return"] < m_zero["bh_net_return"]
+
+    single = t.evaluate_fold(np.array([0.1]), np.array([0.0]), np.array([100.0]), fee=0.001, sell_tax=0.01)
+    assert np.isclose(single["bh_net_return"], -0.012)
+
+    # Return +0.008 untung di 0% pajak (+0.006) tapi rugi di 1% pajak (-0.004) -> abstain.
+    m_probs = np.linspace(0.30, 0.80, 120)
+    m_fwd = np.full(120, 0.008, dtype=np.float64)
+    m_close = np.full(120, 100.0, dtype=np.float64)
+    sel_zero = t.select_threshold_from_oof(
+        m_probs, m_fwd, m_close, fee=0.001, sell_tax=0.0, horizon=4, min_prob=0.50, min_trades=5
+    )
+    sel_tax = t.select_threshold_from_oof(
+        m_probs, m_fwd, m_close, fee=0.001, sell_tax=0.01, horizon=4, min_prob=0.50, min_trades=5
+    )
+    assert not sel_zero["abstained"]
+    assert sel_tax["abstained"]
+    assert sel_tax["threshold"] == 1.0
+
+
+@pytest.mark.parametrize("bad_tax", [-0.0001, -0.01, 0.0501, 0.1, float("nan"), float("inf"), float("-inf")])
+def test_sell_tax_validation_rejects_invalid_values(bad_tax: float, tmp_path: Path):
+    with pytest.raises(ValueError):
+        t.validate_sell_tax(bad_tax)
+    with pytest.raises(ValueError):
+        t.features(t.synthetic(120), sell_tax=bad_tax)
+    with pytest.raises(ValueError):
+        t.holdout_features(t.synthetic(120), 100, sell_tax=bad_tax)
+    with pytest.raises(ValueError):
+        t.breakeven_probability(np.array([0.02, -0.01]), sell_tax=bad_tax)
+    with pytest.raises(ValueError):
+        t.select_threshold_from_oof(
+            np.array([0.6, 0.7]), np.array([0.02, -0.01]), np.array([100.0, 101.0]), sell_tax=bad_tax
+        )
+    with pytest.raises(ValueError):
+        t.calibrate_threshold(
+            np.zeros((10, 2)), np.array([0, 1] * 5), np.zeros(10), np.full(10, 100.0), sell_tax=bad_tax
+        )
+    with pytest.raises(ValueError):
+        t.evaluate_fold(np.array([0.6]), np.array([0.02]), np.array([100.0]), sell_tax=bad_tax)
+    df = t.features(t.synthetic(200), sell_tax=0.0)
+    with pytest.raises(ValueError):
+        t.walk_forward(df, folds=2, sell_tax=bad_tax)
+    with pytest.raises(ValueError):
+        t.tune_hyperparameters(df, n_trials=1, folds=2, sell_tax=bad_tax)
+    with pytest.raises(ValueError):
+        t.main([f"--sell-tax={bad_tax}", "--out", str(tmp_path / "x.onnx")])
+
+
+@pytest.mark.parametrize("bad_type", [True, False, "0.01", None])
+def test_sell_tax_validation_rejects_non_numeric(bad_type):
+    with pytest.raises(ValueError):
+        t.validate_sell_tax(bad_type)
+
+
+def test_main_sell_tax_cli_zero_and_boundary(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    import json
+
+    assert t.validate_sell_tax(0.0) == 0.0
+    assert t.validate_sell_tax(0.05) == 0.05
+
+    out_zero = tmp_path / "zero.onnx"
+    t.main([
+        "--n-trials", "1", "--folds", "2", "--seed", "7",
+        "--threshold", "0.55", "--sell-tax", "0.0", "--out", str(out_zero),
+    ])
+    stdout_zero = capsys.readouterr().out
+    assert "sell_tax=0.0000" in stdout_zero
+    assert "round_trip=0.0020" in stdout_zero
+    assert "pasca-biaya 0.200% round-trip" in stdout_zero
+    assert "pajak jual=0.00%" in stdout_zero
+    meta_zero = json.loads((tmp_path / "zero.onnx.meta.json").read_text(encoding="utf-8"))
+    assert meta_zero["fee"] == t.FEE
+    assert meta_zero["sell_tax"] == 0.0
+
+    out_max = tmp_path / "max.onnx"
+    t.main([
+        "--n-trials", "1", "--folds", "2", "--seed", "7",
+        "--threshold", "0.55", "--sell-tax", "0.05", "--out", str(out_max),
+    ])
+    stdout_max = capsys.readouterr().out
+    assert "sell_tax=0.0500" in stdout_max
+    assert "round_trip=0.0520" in stdout_max
+    assert "pasca-biaya 5.200% round-trip" in stdout_max
+    assert "pajak jual=5.00%" in stdout_max
+    meta_max = json.loads((tmp_path / "max.onnx.meta.json").read_text(encoding="utf-8"))
+    assert meta_max["sell_tax"] == 0.05

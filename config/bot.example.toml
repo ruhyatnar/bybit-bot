@@ -11,6 +11,7 @@ max_daily_loss = 0.02       # berhenti buka posisi baru jika rugi 2% hari itu
 max_total_drawdown = 0.10   # kill switch di rugi 10% dari modal awal bot
 max_open_positions = 1
 fee_rate = 0.001            # Bybit spot non-VIP: 0,1% per order
+sell_tax_rate = 0.01        # Pajak jual kripto 1% atas nilai jual (PPh 22 bursa luar negeri; tidak dipotong Bybit)
 
 [strategy]
 ema_fast = 20                       # EMA cepat (jumlah bar)
@@ -26,6 +27,18 @@ state_path = "state/risk_state.toml"
 # Kosongkan untuk memakai seluruh ekuitas akun. Untuk isolasi penuh, tetap disarankan memakai
 # subaccount Bybit khusus bot. Jika ekuitas awal akun < bot_capital, bot menolak semua entry.
 # bot_capital = 1000.0
+# Rem entry (2A.7): hanya menahan entry baru, tidak pernah menahan keluar/stop/kill switch.
+brake_enabled = true
+
+[strategy.brake]
+cooldown_bars = 1           # jeda 1 bar setelah keluar
+stop_streak_count = 2       # 2 stop dalam 24 bar -> kunci 12 bar
+stop_streak_window = 24
+stop_streak_lock = 12
+dd_window_bars = 72         # drawdown 5% dalam 72 bar (min. 3 trade) -> kunci 24 bar
+dd_min_trades = 3
+dd_threshold = 0.05
+dd_lock_bars = 24
 
 # Metrik Prometheus (/metrics) diatur lewat env, bukan file ini:
 #   BOT_METRICS_ADDR=127.0.0.1:9898   # bawaan; hanya loopback, alamat lain menonaktifkan metrik

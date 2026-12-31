@@ -419,6 +419,9 @@ async fn status_contract_and_state_for_missing_corrupt_and_valid_file() {
         killed: false,
         account_baseline: Some(5000.0),
         bot_capital: Some(1000.0),
+        daily_utc_day: None,
+        daily_start_equity: None,
+        accrued_sell_tax: 0.0,
     };
     valid.save(&state_path).unwrap();
     let ok_res = router
@@ -502,6 +505,9 @@ async fn kill_requires_confirm_true() {
         killed: false,
         account_baseline: None,
         bot_capital: None,
+        daily_utc_day: None,
+        daily_start_equity: None,
+        accrued_sell_tax: 0.0,
     }
     .save(&state_path)
     .unwrap();
@@ -590,6 +596,9 @@ async fn kill_concurrent_requests_serialize_safely() {
         killed: false,
         account_baseline: Some(1500.0),
         bot_capital: None,
+        daily_utc_day: None,
+        daily_start_equity: None,
+        accrued_sell_tax: 0.0,
     }
     .save(&state_path)
     .unwrap();
@@ -627,7 +636,7 @@ async fn kill_concurrent_requests_serialize_safely() {
 }
 
 #[tokio::test]
-async fn kill_fails_safely_when_state_missing_corrupt_or_symlink() {
+async fn kill_creates_state_when_missing_and_fails_safely_when_corrupt_or_symlink() {
     let dir = TempDir::new("kill-errors");
     let missing_path = dir.join("missing.toml");
     let router = app(make_state(&missing_path, false));
@@ -644,12 +653,22 @@ async fn kill_fails_safely_when_state_missing_corrupt_or_symlink() {
         )
         .await
         .unwrap();
-    assert_eq!(res.status(), StatusCode::CONFLICT);
-    assert!(!missing_path.exists());
-    assert!(
-        !dir.join(".missing.toml.lock").exists(),
-        "state kosong tidak boleh membuat file lock"
-    );
+    assert_eq!(res.status(), StatusCode::OK);
+    let created = RiskState::load(&missing_path).unwrap().unwrap();
+    assert!(created.killed);
+    assert_eq!(created.start_equity, 0.0);
+    assert!(created.account_baseline.is_none() && created.bot_capital.is_none());
+    let raw = std::fs::read_to_string(&missing_path).unwrap();
+    assert!(!raw.contains("account_baseline") && !raw.contains("bot_capital"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&missing_path)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
 
     // Corrupt file returns 422 and stays untouched.
     let corrupt_path = dir.join("corrupt.toml");
@@ -681,6 +700,9 @@ async fn kill_fails_safely_when_state_missing_corrupt_or_symlink() {
             killed: false,
             account_baseline: None,
             bot_capital: None,
+            daily_utc_day: None,
+            daily_start_equity: None,
+            accrued_sell_tax: 0.0,
         }
         .save(&target)
         .unwrap();
@@ -702,6 +724,33 @@ async fn kill_fails_safely_when_state_missing_corrupt_or_symlink() {
             .unwrap();
         assert_eq!(sym_res.status(), StatusCode::UNPROCESSABLE_ENTITY);
         assert!(!RiskState::load(&target).unwrap().unwrap().killed);
+
+        // Dangling symlink, FIFO, dan direktori tetap ditolak tanpa membuat file baru.
+        let ghost = dir.join("ghost-target.toml");
+        let dangling = dir.join("dangling.toml");
+        std::os::unix::fs::symlink(&ghost, &dangling).unwrap();
+        let fifo = dir.join("fifo.toml");
+        let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        let as_dir = dir.join("dir.toml");
+        std::fs::create_dir(&as_dir).unwrap();
+        for bad in [&dangling, &fifo, &as_dir] {
+            let r = app(make_state(bad, false));
+            let (c, t) = login_and_extract(&r).await;
+            let res = r
+                .oneshot(
+                    Request::post("/api/kill")
+                        .header(header::COOKIE, &c)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header("x-csrf-token", &t)
+                        .body(Body::from(r#"{"confirm":true}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        }
+        assert!(!ghost.exists());
     }
 }
 
@@ -884,6 +933,9 @@ async fn kill_returns_503_when_state_lock_is_held() {
         killed: false,
         account_baseline: None,
         bot_capital: None,
+        daily_utc_day: None,
+        daily_start_equity: None,
+        accrued_sell_tax: 0.0,
     }
     .save(&state_path)
     .unwrap();
@@ -1068,7 +1120,8 @@ fn ui_sources() -> Vec<(String, String)> {
 fn ui_sources_reflect_flatten_behavior() {
     let all: String = ui_sources().into_iter().map(|(_, c)| c).collect();
     assert!(all.contains("Action::Flatten"));
-    assert!(all.contains("pada bar berikutnya"));
+    assert!(all.contains("dalam beberapa detik (cek tiap 5 detik)"));
+    assert!(!all.contains("pada bar berikutnya"));
 }
 
 #[test]
@@ -1247,6 +1300,9 @@ async fn kill_succeeds_even_when_db_is_unreachable() {
         killed: false,
         account_baseline: None,
         bot_capital: None,
+        daily_utc_day: None,
+        daily_start_equity: None,
+        accrued_sell_tax: 0.0,
     }
     .save(&path)
     .unwrap();
@@ -1528,4 +1584,297 @@ async fn candles_empty_csv_returns_empty_lists_and_null_last_ts() {
     let v = body_json(res).await;
     assert!(v["last_ts"].is_null());
     assert_eq!(v["candles"], json!([]));
+}
+
+// ---- Validasi field 2A (daily_utc_day, daily_start_equity, accrued_sell_tax) ----
+
+#[tokio::test]
+async fn state_and_kill_preserve_daily_and_sell_tax_fields() {
+    let dir = TempDir::new("daily-tax-ok");
+    let state_path = dir.join("risk_state.toml");
+    std::fs::write(
+        &state_path,
+        "start_equity = 10000.0\nkilled = false\naccount_baseline = 12000.0\nbot_capital = 5000.0\ndaily_utc_day = 20453\ndaily_start_equity = 9850.5\naccrued_sell_tax = 12.75\ncustom_note = \"preserve-2a\"\n",
+    )
+    .unwrap();
+
+    let router = app(make_state(&state_path, false));
+    let (cookie, csrf) = login_and_extract(&router).await;
+
+    let st = get_with_cookie(&router, "/api/state", Some(&cookie)).await;
+    assert_eq!(st.status(), StatusCode::OK);
+    let sv = body_json(st).await;
+    assert_eq!(sv["state_available"], true);
+    assert_eq!(sv["state_status"], "ready");
+    assert_eq!(sv["risk_state"]["start_equity"], 10000.0);
+    assert_eq!(sv["risk_state"]["killed"], false);
+    assert_eq!(sv["risk_state"]["account_baseline"], 12000.0);
+    assert_eq!(sv["risk_state"]["bot_capital"], 5000.0);
+
+    let kill = router
+        .oneshot(
+            Request::post("/api/kill")
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-csrf-token", &csrf)
+                .body(Body::from(r#"{"confirm":true}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(kill.status(), StatusCode::OK);
+    let kv = body_json(kill).await;
+    assert_eq!(kv["ok"], true);
+    assert_eq!(kv["killed"], true);
+    assert_eq!(kv["start_equity"], 10000.0);
+    assert_eq!(kv["account_baseline"], 12000.0);
+    assert_eq!(kv["bot_capital"], 5000.0);
+
+    let loaded = RiskState::load(&state_path).unwrap().unwrap();
+    assert!(loaded.killed);
+    assert_eq!(loaded.start_equity, 10000.0);
+    assert_eq!(loaded.account_baseline, Some(12000.0));
+    assert_eq!(loaded.bot_capital, Some(5000.0));
+    assert_eq!(loaded.daily_utc_day, Some(20453));
+    assert_eq!(loaded.daily_start_equity, Some(9850.5));
+    assert_eq!(loaded.accrued_sell_tax, 12.75);
+
+    let raw = std::fs::read_to_string(&state_path).unwrap();
+    let table: toml::Table = toml::from_str(&raw).unwrap();
+    assert_eq!(table["killed"].as_bool(), Some(true));
+    assert_eq!(table["daily_utc_day"].as_integer(), Some(20453));
+    assert_eq!(table["daily_start_equity"].as_float(), Some(9850.5));
+    assert_eq!(table["accrued_sell_tax"].as_float(), Some(12.75));
+    assert_eq!(table["custom_note"].as_str(), Some("preserve-2a"));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&state_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "mode file state harus 0600");
+    }
+
+    let mut entries: Vec<_> = std::fs::read_dir(&dir.path)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    entries.sort();
+    assert_eq!(entries, vec![".risk_state.toml.lock", "risk_state.toml"]);
+
+    // Batas bawah sah: daily_utc_day = 0 dan accrued_sell_tax = 0.0.
+    let zero_path = dir.join("zero_bounds.toml");
+    std::fs::write(
+        &zero_path,
+        "start_equity = 100.0\nkilled = false\ndaily_utc_day = 0\ndaily_start_equity = 0.01\naccrued_sell_tax = 0.0\n",
+    )
+    .unwrap();
+    let zero_router = app(make_state(&zero_path, false));
+    let (zc, zt) = login_and_extract(&zero_router).await;
+    let zst = body_json(get_with_cookie(&zero_router, "/api/state", Some(&zc)).await).await;
+    assert_eq!(zst["state_available"], true);
+    assert_eq!(zst["state_status"], "ready");
+    let zkill = zero_router
+        .oneshot(
+            Request::post("/api/kill")
+                .header(header::COOKIE, &zc)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-csrf-token", &zt)
+                .body(Body::from(r#"{"confirm":true}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(zkill.status(), StatusCode::OK);
+    let zraw = std::fs::read_to_string(&zero_path).unwrap();
+    let ztable: toml::Table = toml::from_str(&zraw).unwrap();
+    assert_eq!(ztable["killed"].as_bool(), Some(true));
+    assert_eq!(ztable["daily_utc_day"].as_integer(), Some(0));
+    assert_eq!(ztable["daily_start_equity"].as_float(), Some(0.01));
+    assert_eq!(ztable["accrued_sell_tax"].as_float(), Some(0.0));
+
+    // Symlink ke file valid berfield harian/pajak tetap ditolak tanpa mengubah target.
+    #[cfg(unix)]
+    {
+        let target = dir.join("sym_target.toml");
+        std::fs::write(
+            &target,
+            "start_equity = 5000.0\nkilled = false\ndaily_utc_day = 20453\ndaily_start_equity = 4900.0\naccrued_sell_tax = 3.5\n",
+        )
+        .unwrap();
+        let link = dir.join("sym_link.toml");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let sym_router = app(make_state(&link, false));
+        let (sc, st_tok) = login_and_extract(&sym_router).await;
+        let sst = body_json(get_with_cookie(&sym_router, "/api/state", Some(&sc)).await).await;
+        assert_eq!(sst["state_available"], false);
+        assert_eq!(sst["state_status"], "unsafe");
+        let skill = sym_router
+            .oneshot(
+                Request::post("/api/kill")
+                    .header(header::COOKIE, &sc)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-csrf-token", &st_tok)
+                    .body(Body::from(r#"{"confirm":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(skill.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(!RiskState::load(&target).unwrap().unwrap().killed);
+    }
+}
+
+#[tokio::test]
+async fn state_and_kill_reject_invalid_daily_and_sell_tax_fields() {
+    let dir = TempDir::new("daily-tax-invalid");
+    let cases = [
+        (
+            "day_without_equity",
+            "start_equity = 1000.0\nkilled = false\ndaily_utc_day = 20453\n",
+        ),
+        (
+            "equity_without_day",
+            "start_equity = 1000.0\nkilled = false\ndaily_start_equity = 1000.0\n",
+        ),
+        (
+            "day_equity_zero",
+            "start_equity = 1000.0\nkilled = false\ndaily_utc_day = 20453\ndaily_start_equity = 0.0\n",
+        ),
+        (
+            "day_equity_neg_zero",
+            "start_equity = 1000.0\nkilled = false\ndaily_utc_day = 20453\ndaily_start_equity = -0.0\n",
+        ),
+        (
+            "day_equity_negative",
+            "start_equity = 1000.0\nkilled = false\ndaily_utc_day = 20453\ndaily_start_equity = -100.0\n",
+        ),
+        (
+            "day_equity_nan",
+            "start_equity = 1000.0\nkilled = false\ndaily_utc_day = 20453\ndaily_start_equity = nan\n",
+        ),
+        (
+            "day_equity_inf",
+            "start_equity = 1000.0\nkilled = false\ndaily_utc_day = 20453\ndaily_start_equity = inf\n",
+        ),
+        (
+            "day_equity_neg_inf",
+            "start_equity = 1000.0\nkilled = false\ndaily_utc_day = 20453\ndaily_start_equity = -inf\n",
+        ),
+        (
+            "tax_negative",
+            "start_equity = 1000.0\nkilled = false\naccrued_sell_tax = -0.01\n",
+        ),
+        (
+            "tax_nan",
+            "start_equity = 1000.0\nkilled = false\naccrued_sell_tax = nan\n",
+        ),
+        (
+            "tax_inf",
+            "start_equity = 1000.0\nkilled = false\naccrued_sell_tax = inf\n",
+        ),
+        (
+            "tax_neg_inf",
+            "start_equity = 1000.0\nkilled = false\naccrued_sell_tax = -inf\n",
+        ),
+        (
+            "day_negative",
+            "start_equity = 1000.0\nkilled = false\ndaily_utc_day = -1\ndaily_start_equity = 1000.0\n",
+        ),
+        (
+            "day_wrong_type",
+            "start_equity = 1000.0\nkilled = false\ndaily_utc_day = \"20453\"\ndaily_start_equity = 1000.0\n",
+        ),
+        (
+            "tax_wrong_type",
+            "start_equity = 1000.0\nkilled = false\naccrued_sell_tax = \"12.5\"\n",
+        ),
+    ];
+
+    for (label, content) in cases {
+        let filename = format!("secret-{label}.toml");
+        let path = dir.join(&filename);
+        std::fs::write(&path, content).unwrap();
+
+        let router = app(make_state(&path, false));
+        let (cookie, csrf) = login_and_extract(&router).await;
+
+        let st = get_with_cookie(&router, "/api/state", Some(&cookie)).await;
+        assert_eq!(st.status(), StatusCode::OK, "{label}");
+        let sv = body_json(st).await;
+        assert_eq!(sv["state_available"], false, "{label}");
+        assert_eq!(sv["state_status"], "corrupt", "{label}");
+        assert!(sv["risk_state"].is_null(), "{label}");
+        assert!(!sv.to_string().contains(&filename), "{label}");
+
+        // Kontrak eksisting bot-web: file korup/tidak valid membalas 422 UNPROCESSABLE_ENTITY.
+        let kill = router
+            .oneshot(
+                Request::post("/api/kill")
+                    .header(header::COOKIE, &cookie)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::from(r#"{"confirm":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(kill.status(), StatusCode::UNPROCESSABLE_ENTITY, "{label}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            content,
+            "file state tidak boleh berubah untuk kasus {label}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn legacy_state_file_without_daily_or_tax_loads_and_kills_cleanly() {
+    let dir = TempDir::new("legacy-state");
+    let state_path = dir.join("risk_state.toml");
+    std::fs::write(&state_path, "start_equity = 2500.5\nkilled = false\n").unwrap();
+
+    let router = app(make_state(&state_path, false));
+    let (cookie, csrf) = login_and_extract(&router).await;
+
+    let st = get_with_cookie(&router, "/api/state", Some(&cookie)).await;
+    assert_eq!(st.status(), StatusCode::OK);
+    let sv = body_json(st).await;
+    assert_eq!(sv["state_available"], true);
+    assert_eq!(sv["state_status"], "ready");
+    assert_eq!(sv["risk_state"]["start_equity"], 2500.5);
+    assert_eq!(sv["risk_state"]["killed"], false);
+    assert!(sv["risk_state"]["account_baseline"].is_null());
+    assert!(sv["risk_state"]["bot_capital"].is_null());
+
+    let kill = router
+        .oneshot(
+            Request::post("/api/kill")
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-csrf-token", &csrf)
+                .body(Body::from(r#"{"confirm":true}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(kill.status(), StatusCode::OK);
+    let kv = body_json(kill).await;
+    assert_eq!(kv["ok"], true);
+    assert_eq!(kv["killed"], true);
+    assert_eq!(kv["start_equity"], 2500.5);
+
+    let loaded = RiskState::load(&state_path).unwrap().unwrap();
+    assert!(loaded.killed);
+    assert_eq!(loaded.start_equity, 2500.5);
+    assert!(loaded.account_baseline.is_none());
+    assert!(loaded.bot_capital.is_none());
+    assert!(loaded.daily_utc_day.is_none());
+    assert!(loaded.daily_start_equity.is_none());
+    assert_eq!(loaded.accrued_sell_tax, 0.0);
+
+    let raw = std::fs::read_to_string(&state_path).unwrap();
+    let table: toml::Table = toml::from_str(&raw).unwrap();
+    assert_eq!(table.len(), 2);
+    assert_eq!(table["start_equity"].as_float(), Some(2500.5));
+    assert_eq!(table["killed"].as_bool(), Some(true));
 }

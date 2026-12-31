@@ -75,6 +75,7 @@ fn risk_cfg() -> RiskConfig {
         max_total_drawdown: 0.20,
         max_open_positions: 1,
         fee_rate: 0.001,
+        sell_tax_rate: 0.0,
     }
 }
 

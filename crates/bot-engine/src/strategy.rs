@@ -3,16 +3,18 @@
 //! Keputusan ada di [`EmaRiskLogic`] (murni, diuji tanpa engine). [`EmaRiskStrategy`] hanya
 //! menerjemahkan keputusan itu menjadi order NautilusTrader.
 
-use std::{cell::RefCell, fmt::Debug, path::PathBuf, rc::Rc, sync::Arc};
+use std::{cell::RefCell, fmt::Debug, num::NonZeroUsize, path::PathBuf, rc::Rc, sync::Arc};
 
-use crate::{data::SIZE_PRECISION, metrics::Metrics};
+use crate::{StartupPosition, data::SIZE_PRECISION, metrics::Metrics};
 use bot_core::{
+    brake::{self, EntryBrake, EntryBrakeState},
     config::{RiskConfig, StrategyConfig},
+    position_state::{self, OpenPositionState},
     risk::{Decision, RiskGuard, RiskState},
 };
 use bot_notify::{Event, Notifier};
 use nautilus_common::{actor::DataActor, timer::TimeEvent};
-use nautilus_core::DurationNanos;
+use nautilus_core::{DurationNanos, UnixNanos};
 use nautilus_indicators::{
     average::ema::ExponentialMovingAverage,
     indicator::{Indicator, MovingAverage},
@@ -33,6 +35,7 @@ use nautilus_trading::{
     nautilus_strategy,
     strategy::{Strategy, StrategyConfig as NautilusStrategyConfig, StrategyCore},
 };
+use rust_decimal::prelude::ToPrimitive;
 
 const NANOS_PER_SEC: u64 = 1_000_000_000;
 const SECS_PER_DAY: u64 = 86_400;
@@ -48,6 +51,11 @@ pub const STOP_CONFIRM_TIMEOUT_NS: u64 = 10 * NANOS_PER_SEC;
 /// sebelum batas 10 detik diperiksa, sementara di live langsung dibatalkan saat `Accepted`.
 const STOP_CONFIRM_POLL_NS: u64 = NANOS_PER_SEC;
 const STOP_CONFIRM_ALERT: &str = "stop_confirm";
+/// Interval cek file kill switch (dan retry tutup posisi) tanpa menunggu bar berikutnya.
+pub const KILL_POLL_INTERVAL_NS: u64 = 5 * NANOS_PER_SEC;
+const KILL_POLL_ALERT: &str = "kill_poll";
+/// Bar historis yang dimuat saat start = `ema_slow` x pengali ini, agar EMA konvergen.
+pub const WARMUP_BARS_MULTIPLIER: usize = 4;
 
 /// Siklus hidup stop-loss setelah entry terisi. Keluar yang disengaja (`flatten`, exit, stop
 /// terisi, posisi tertutup) selalu kembali ke `None` sebelum bursa membatalkan stop, sehingga
@@ -101,6 +109,18 @@ pub fn utc_day(ts_ns: u64) -> u64 {
 
 pub fn data_age_secs(bar_ts_ns: u64, now_ns: u64) -> u64 {
     now_ns.saturating_sub(bar_ts_ns) / NANOS_PER_SEC
+}
+
+fn bar_index(bar_ts_ns: u64) -> u64 {
+    bar_ts_ns / (BAR_SECS * NANOS_PER_SEC)
+}
+
+fn net_equity_value(gross_equity: f64, accrued_sell_tax: f64) -> f64 {
+    if gross_equity.is_finite() && accrued_sell_tax.is_finite() {
+        (gross_equity - accrued_sell_tax).max(0.0)
+    } else {
+        f64::NAN
+    }
 }
 
 /// Bulatkan ke bawah ke kelipatan ukuran terkecil; None jika di bawah ukuran minimum.
@@ -215,14 +235,21 @@ pub struct EmaRiskLogic {
     bot_capital: Option<f64>,
     baseline_account_equity: Option<f64>,
     capital_error_logged: bool,
+    loaded_sell_tax: f64,
+    pending_sell_tax: f64,
+    brake: Option<EntryBrake>,
+    brake_loaded: bool,
     fast: ExponentialMovingAverage,
     slow: ExponentialMovingAverage,
     prev_fast_above: Option<bool>,
     day: Option<u64>,
+    /// `ts_event` bar terakhir yang masuk ke EMA (warmup atau live); bar lama/duplikat dilewati.
+    last_bar_ts: Option<u64>,
 }
 
 impl EmaRiskLogic {
     pub fn new(risk: RiskConfig, cfg: StrategyConfig) -> Self {
+        let brake = cfg.brake_enabled.then(|| EntryBrake::new(cfg.brake));
         Self {
             fast: ExponentialMovingAverage::new(cfg.ema_fast, None),
             slow: ExponentialMovingAverage::new(cfg.ema_slow, None),
@@ -236,9 +263,47 @@ impl EmaRiskLogic {
             bot_capital: None,
             baseline_account_equity: None,
             capital_error_logged: false,
+            loaded_sell_tax: 0.0,
+            pending_sell_tax: 0.0,
+            brake,
+            brake_loaded: false,
             prev_fast_above: None,
             day: None,
+            last_bar_ts: None,
         }
+    }
+
+    /// Isi EMA dari bar historis tanpa menyentuh `RiskGuard`, file state, atau order.
+    /// Bar yang tidak lebih baru dari bar terakhir yang sudah masuk dilewati.
+    pub fn warm_up_bar(&mut self, close: f64, bar_ts: u64) {
+        if !close.is_finite() || self.is_seen_bar(bar_ts) {
+            return;
+        }
+        self.last_bar_ts = Some(bar_ts);
+        self.fast.update_raw(close);
+        self.slow.update_raw(close);
+        if self.fast.initialized() && self.slow.initialized() {
+            self.prev_fast_above = Some(self.fast.value() > self.slow.value());
+        }
+    }
+
+    /// True bila bar ini tidak lebih baru dari bar terakhir yang sudah diproses.
+    pub fn is_seen_bar(&self, bar_ts: u64) -> bool {
+        self.last_bar_ts.is_some_and(|t| bar_ts <= t)
+    }
+
+    /// `(fast, slow)` bila kedua EMA sudah terinisialisasi.
+    pub fn ema_values(&self) -> Option<(f64, f64)> {
+        (self.fast.initialized() && self.slow.initialized())
+            .then(|| (self.fast.value(), self.slow.value()))
+    }
+
+    /// Baca ulang file state dan kembalikan apakah bot sedang killed. Dipanggil timer 5 detik.
+    pub fn poll_kill_switch(&mut self) -> bool {
+        if self.state_path.is_some() {
+            self.check_saved_state();
+        }
+        self.is_killed()
     }
 
     /// Simpan modal awal dan kill switch di `path` agar bertahan saat restart.
@@ -275,7 +340,13 @@ impl EmaRiskLogic {
                         .account_baseline
                         .is_none_or(|b| b.is_finite() && b > 0.0)
                     && state.bot_capital.is_none_or(|c| c.is_finite() && c > 0.0)
-                    && (state.bot_capital.is_some() == state.account_baseline.is_some());
+                    && (state.bot_capital.is_some() == state.account_baseline.is_some())
+                    && (state.daily_utc_day.is_some() == state.daily_start_equity.is_some())
+                    && state
+                        .daily_start_equity
+                        .is_none_or(|d| d.is_finite() && d > 0.0)
+                    && state.accrued_sell_tax.is_finite()
+                    && state.accrued_sell_tax >= 0.0;
                 if !valid {
                     log::error!(
                         "state risiko di {} memuat nilai tidak valid; trading dihentikan",
@@ -283,6 +354,16 @@ impl EmaRiskLogic {
                     );
                     self.trip_disk_fail_closed();
                     return None;
+                }
+                self.loaded_sell_tax = state.accrued_sell_tax;
+                // Kill dari bot-web sebelum bar pertama: belum ada ekuitas/baseline/modal tercatat.
+                if state.killed
+                    && state.start_equity == 0.0
+                    && state.account_baseline.is_none()
+                    && state.bot_capital.is_none()
+                {
+                    self.trip_disk_fail_closed();
+                    return Some(Some(state));
                 }
                 if !bot_capital_matches(state.bot_capital, self.bot_capital) {
                     log::error!(
@@ -307,10 +388,61 @@ impl EmaRiskLogic {
         }
     }
 
-    fn init_guard(&self, equity: f64, saved_state: Option<RiskState>) -> RiskGuard {
+    fn load_brake_once(&mut self) -> bool {
+        if self.brake_loaded || self.brake.is_none() {
+            return true;
+        }
+        self.brake_loaded = true;
+        let Some(ref state_path) = self.state_path else {
+            return true;
+        };
+        let brake_path = brake::companion_path(state_path);
+        match EntryBrakeState::load(&brake_path) {
+            Ok(Some(state)) => {
+                if state.exits.iter().any(|e| !e.return_pct.is_finite()) {
+                    log::error!(
+                        "state rem entry di {} memuat nilai tidak valid; trading dihentikan",
+                        brake_path.display()
+                    );
+                    self.trip_disk_fail_closed();
+                    return false;
+                }
+                if let Some(b) = &mut self.brake {
+                    *b = EntryBrake::restore(self.cfg.brake, state);
+                }
+                true
+            }
+            Ok(None) => true,
+            Err(e) => {
+                log::error!("{e}; trading dihentikan");
+                self.trip_disk_fail_closed();
+                false
+            }
+        }
+    }
+
+    fn init_guard(
+        &mut self,
+        net_equity: f64,
+        saved_state: Option<RiskState>,
+        utc_day: u64,
+    ) -> RiskGuard {
+        let pending = std::mem::take(&mut self.pending_sell_tax);
         let mut g = match saved_state {
-            Some(s) => RiskGuard::restore(self.risk, s, equity),
-            None => RiskGuard::new(self.risk, equity),
+            Some(mut s) => {
+                s.accrued_sell_tax += pending;
+                RiskGuard::restore_on_day(self.risk, s, net_equity, utc_day)
+            }
+            None => {
+                let mut g = RiskGuard::new(self.risk, net_equity);
+                g.new_day_on(utc_day, net_equity);
+                if pending > 0.0 {
+                    let mut s = g.state();
+                    s.accrued_sell_tax = pending;
+                    g = RiskGuard::restore_on_day(self.risk, s, net_equity, utc_day);
+                }
+                g
+            }
         };
         if self.manual_kill {
             g.kill();
@@ -372,12 +504,66 @@ impl EmaRiskLogic {
         }
     }
 
+    pub fn record_sell_tax(&mut self, sell_notional: f64) -> f64 {
+        let tax = if let Some(guard) = self.guard.as_mut() {
+            guard.record_sell_tax(sell_notional)
+        } else if self.risk.sell_tax_rate > 0.0 && sell_notional.is_finite() && sell_notional > 0.0
+        {
+            let t = sell_notional * self.risk.sell_tax_rate;
+            self.pending_sell_tax += t;
+            t
+        } else {
+            0.0
+        };
+        if tax > 0.0 {
+            self.persist();
+        }
+        tax
+    }
+
+    pub fn accrued_sell_tax(&self) -> f64 {
+        match &self.guard {
+            Some(g) => g.accrued_sell_tax(),
+            None => self.loaded_sell_tax + self.pending_sell_tax,
+        }
+    }
+
+    pub fn record_trade_exit(
+        &mut self,
+        bar_ts_ns: u64,
+        is_stop: bool,
+        equity_before: f64,
+        equity_after: f64,
+    ) {
+        if !self.load_brake_once() {
+            return;
+        }
+        let Some(brake) = self.brake.as_mut() else {
+            return;
+        };
+        brake.record_exit(bar_index(bar_ts_ns), is_stop, equity_before, equity_after);
+        let state = brake.state();
+        if let Some(ref state_path) = self.state_path
+            && !self.state_write_blocked
+        {
+            let brake_path = brake::companion_path(state_path);
+            if let Err(e) = state.save(&brake_path) {
+                log::error!("{e}; trading dihentikan");
+                self.trip_disk_fail_closed();
+            }
+        }
+    }
+
     pub fn kill(&mut self) {
         self.manual_kill = true;
         if let Some(g) = &mut self.guard {
             g.kill();
         }
         self.persist();
+    }
+
+    pub fn has_state_file(&self) -> bool {
+        self.state_path.is_some()
     }
 
     pub fn is_killed(&self) -> bool {
@@ -393,6 +579,7 @@ impl EmaRiskLogic {
         equity: f64,
         in_position: bool,
     ) -> Action {
+        self.last_bar_ts = Some(bar_ts_ns);
         let action = self.decide(close, bar_ts_ns, now_ns, equity, in_position);
         self.persist();
         if self.is_killed() {
@@ -477,20 +664,35 @@ impl EmaRiskLogic {
             } else {
                 None
             };
+        if !self.load_brake_once() {
+            return if in_position {
+                Action::Flatten
+            } else {
+                Action::Hold
+            };
+        }
         let equity = self.effective_equity(account_equity, saved_state);
         match equity {
             Some(eq) => {
+                let net_eq = match &self.guard {
+                    Some(guard) => guard.net_equity(eq),
+                    None => {
+                        let accrued =
+                            saved_state.map_or(0.0, |s| s.accrued_sell_tax) + self.pending_sell_tax;
+                        net_equity_value(eq, accrued)
+                    }
+                };
+                let day = utc_day(bar_ts_ns);
                 if self.guard.is_none() {
-                    self.guard = Some(self.init_guard(eq, saved_state));
+                    self.guard = Some(self.init_guard(net_eq, saved_state, day));
                 }
                 if let Some(guard) = self.guard.as_mut() {
                     guard.set_open_positions(u32::from(in_position));
-                    let day = utc_day(bar_ts_ns);
                     if self.day.is_some_and(|d| d != day) {
-                        guard.new_day(eq);
+                        guard.new_day_on(day, net_eq);
                     }
                     self.day = Some(day);
-                    guard.update_equity(eq);
+                    guard.update_equity(net_eq);
                 }
             }
             None => {
@@ -518,13 +720,19 @@ impl EmaRiskLogic {
         let above = self.fast.value() > self.slow.value();
         match self.prev_fast_above.replace(above) {
             Some(false) if above && !in_position => {
+                if let Some(brake) = &self.brake
+                    && let Err(why) = brake.check_entry(bar_index(bar_ts_ns))
+                {
+                    return Action::Rejected(why);
+                }
                 let (Some(guard), Some(eq)) = (self.guard.as_mut(), equity) else {
                     return Action::Rejected(self.capital_rejection_reason());
                 };
+                let net_eq = guard.net_equity(eq);
                 let stop = stop_price(close, self.cfg.stop_loss_pct);
                 let max_age = self.cfg.max_data_age_intervals * BAR_SECS;
                 let age = data_age_secs(bar_ts_ns, now_ns);
-                match guard.check_entry(eq, close, stop, age, max_age) {
+                match guard.check_entry(net_eq, close, stop, age, max_age) {
                     Decision::Allow { qty } => Action::Enter { qty, stop },
                     Decision::Reject(why) => Action::Rejected(why),
                 }
@@ -543,9 +751,10 @@ pub struct Journal {
     pub stop_fills: usize,
     pub rejections: Vec<&'static str>,
     pub killed: bool,
-    /// PnL bersih (setelah biaya) per posisi yang sudah ditutup.
+    /// PnL bersih (setelah biaya dan pajak jual) per posisi yang sudah ditutup.
     pub trade_pnls: Vec<f64>,
     pub fees: f64,
+    pub total_sell_tax: f64,
     pub notional: f64,
     open_cash: f64,
 }
@@ -572,7 +781,22 @@ pub struct EmaRiskStrategy {
     logic: EmaRiskLogic,
     pending_stop: Option<f64>,
     stop_state: StopState,
+    recovered_position: Option<OpenPositionState>,
+    startup_blocked: Option<&'static str>,
+    tracked_position: Option<OpenPositionState>,
+    /// Offset posisi sintetis akibat menutup posisi Spot pulihan yang tidak dilaporkan Nautilus
+    /// saat start (sell tanpa buy membuat `portfolio.net_position` negatif). Selama `> 0`, strategi
+    /// tidak pernah memanggil `close_all_positions()` agar tidak membeli balik posisi short palsu.
+    synthetic_short_offset: f64,
+    open_entry_equity: Option<f64>,
+    last_exit_was_stop: bool,
+    last_exit_px: Option<f64>,
     close_retries: u8,
+    historical_warmup: bool,
+    kill_poll: bool,
+    /// Penutupan karena kill switch belum tuntas; timer 5 detik mengulang sampai posisi flat.
+    pending_flatten_retry: bool,
+    kill_poll_armed: bool,
     journal: Rc<RefCell<Journal>>,
     metrics: Arc<Metrics>,
     notifier: Notifier,
@@ -607,7 +831,18 @@ impl EmaRiskStrategy {
             logic: EmaRiskLogic::new(risk, cfg),
             pending_stop: None,
             stop_state: StopState::None,
+            recovered_position: None,
+            startup_blocked: None,
+            tracked_position: None,
+            synthetic_short_offset: 0.0,
+            open_entry_equity: None,
+            last_exit_was_stop: false,
+            last_exit_px: None,
             close_retries: 0,
+            historical_warmup: false,
+            kill_poll: false,
+            pending_flatten_retry: false,
+            kill_poll_armed: false,
             journal,
             metrics: Arc::default(),
             notifier: Notifier::disabled(),
@@ -660,6 +895,123 @@ impl EmaRiskStrategy {
         self
     }
 
+    /// Muat bar historis saat start untuk memanaskan EMA (demo/live). Backtest tanpa ini.
+    pub fn with_historical_warmup(mut self, enabled: bool) -> Self {
+        self.historical_warmup = enabled;
+        self
+    }
+
+    /// Aktifkan timer 5 detik untuk kill switch dan retry tutup posisi (butuh file state).
+    /// Bawaan mati: timer menyisipkan event di antara bar sehingga mengubah urutan latensi
+    /// order pada backtest.
+    pub fn with_kill_poll(mut self, enabled: bool) -> Self {
+        self.kill_poll = enabled;
+        self
+    }
+
+    /// Terapkan hasil rekonsiliasi startup (2A.2) sebelum `LiveNode::run()`.
+    pub fn with_startup_position(mut self, pos: StartupPosition) -> Self {
+        match pos {
+            StartupPosition::Flat => {
+                self.recovered_position = None;
+                self.startup_blocked = None;
+            }
+            StartupPosition::Recovered(p) => {
+                self.tracked_position = Some(p.clone());
+                self.recovered_position = Some(p);
+                self.startup_blocked = None;
+            }
+            StartupPosition::Blocked(reason) => {
+                self.recovered_position = None;
+                self.startup_blocked = Some(reason);
+            }
+        }
+        self
+    }
+
+    fn portfolio_net_qty(&self) -> f64 {
+        self.portfolio()
+            .net_position(&self.instrument_id)
+            .to_f64()
+            .unwrap_or(0.0)
+    }
+
+    /// Nautilus Spot Demo tidak selalu melaporkan posisi Spot saat start; saat posisi pulihan
+    /// ditutup lewat jual market/stop, portfolio netting Nautilus menjadi short sintetis (`< 0`).
+    /// Strategi ini long-only, sehingga posisi aktif berarti ada posisi pulihan, ada posisi
+    /// terlacak pasca-pulihan, atau posisi bersih efektif positif.
+    fn is_flat(&self) -> bool {
+        if self.recovered_position.is_some() {
+            return false;
+        }
+        if self.synthetic_short_offset > 0.0 {
+            return self.tracked_position.is_none()
+                && (self.portfolio_net_qty() + self.synthetic_short_offset) < MIN_QTY;
+        }
+        self.portfolio().is_net_flat(&self.instrument_id)
+    }
+
+    fn request_warmup_bars(&mut self) {
+        let limit = self.logic.cfg.ema_slow * WARMUP_BARS_MULTIPLIER;
+        let Some(count) = NonZeroUsize::new(limit) else {
+            return;
+        };
+        let now = self.clock().timestamp_ns().as_u64();
+        let span = (limit as u64 + 2) * BAR_SECS * NANOS_PER_SEC;
+        let start = UnixNanos::from(now.saturating_sub(span)).into();
+        if let Err(e) = self.request_bars(self.bar_type, Some(start), None, Some(count), None, None)
+        {
+            log::warn!("gagal meminta bar historis untuk warmup EMA: {e}");
+        }
+    }
+
+    /// Order jual market yang masih terbuka atau sedang dikirim (penutupan posisi).
+    fn has_pending_sell(&self) -> bool {
+        let sid = StrategyId::from(STRATEGY_ID);
+        let cache = self.cache();
+        let id = Some(&self.instrument_id);
+        let is_close = |o: nautilus_model::orders::OrderAny| o.order_type() == OrderType::Market;
+        cache
+            .orders_open(None, id, Some(&sid), None, Some(OrderSide::Sell))
+            .into_iter()
+            .any(is_close)
+            || cache
+                .orders_inflight(None, id, Some(&sid), None, Some(OrderSide::Sell))
+                .into_iter()
+                .any(is_close)
+    }
+
+    fn cancel_kill_poll(&mut self) {
+        if std::mem::take(&mut self.kill_poll_armed) && self.clock().timer_exists(KILL_POLL_ALERT) {
+            self.clock().cancel_timer(KILL_POLL_ALERT);
+        }
+    }
+
+    /// Cek kill switch tiap 5 detik: tutup posisi segera (sekali) dan ulangi bila gagal.
+    fn kill_poll(&mut self) {
+        let killed = self.logic.poll_kill_switch();
+        if killed && !self.was_killed {
+            self.was_killed = true;
+            self.journal.borrow_mut().killed = true;
+            self.notifier.send(Event::KillSwitch {
+                source: "engine".into(),
+                reason: "kill switch aktif (RiskGuard atau file state)".into(),
+            });
+        }
+        if !killed && !self.pending_flatten_retry {
+            return;
+        }
+        if self.is_flat() {
+            self.pending_flatten_retry = false;
+        } else if !self.has_pending_sell() {
+            self.pending_flatten_retry = true;
+            if let Err(e) = self.flatten() {
+                log::error!("gagal menutup posisi: {e}");
+                self.note_error("tutup posisi", &e.to_string());
+            }
+        }
+    }
+
     /// None bila akun belum ada.
     fn equity(&self, close: f64) -> Option<f64> {
         let account = self.cache().account_for_venue(&self.instrument_id.venue)?;
@@ -699,18 +1051,21 @@ impl EmaRiskStrategy {
             FailResponse::DropPendingStop => {
                 log::warn!("order beli {id} gagal: {reason}");
                 self.pending_stop = None;
+                self.open_entry_equity = None;
             }
             FailResponse::GiveUp => {
+                self.pending_flatten_retry = true;
                 log::error!(
-                    "order jual {id} gagal ({reason}); batas percobaan habis sampai bar berikutnya"
+                    "order jual {id} gagal ({reason}); batas percobaan langsung habis, menunggu retry timer"
                 );
                 self.note_error(
                     "order jual",
-                    &format!("gagal ({reason}); batas percobaan habis"),
+                    &format!("gagal ({reason}); menunggu retry timer"),
                 );
             }
             FailResponse::Flatten => {
                 self.close_retries += 1;
+                self.pending_flatten_retry = true;
                 log::error!("order jual {id} gagal ({reason}); posisi ditutup");
                 self.note_error("order jual", &format!("gagal ({reason}); posisi ditutup"));
                 if let Err(e) = self.flatten() {
@@ -741,16 +1096,126 @@ impl EmaRiskStrategy {
     }
 
     fn stop_lost(&mut self, id: &ClientOrderId, how: &str) {
-        let in_position = !self.portfolio().is_net_flat(&self.instrument_id);
+        let in_position = !self.is_flat();
         if self.stop_state.lost(id, in_position) {
             self.stop_guard_tripped(&format!("stop {id} {how} saat posisi terbuka"));
         }
     }
 
+    fn exit_bar_ts_ns(&self) -> u64 {
+        let now = self.clock().timestamp_ns().as_u64();
+        if now > 0 {
+            now
+        } else {
+            self.logic.last_bar_ts.unwrap_or(0)
+        }
+    }
+
+    fn save_position_state(&mut self, pos: &OpenPositionState) -> bool {
+        let Some(ref state_path) = self.logic.state_path else {
+            return true;
+        };
+        let pos_path = position_state::companion_path(state_path);
+        if let Err(e) = pos.save(&pos_path) {
+            log::error!(
+                "gagal menyimpan posisi terbuka {}: {e}; trading dihentikan",
+                pos_path.display()
+            );
+            self.note_error("state posisi", &format!("gagal menyimpan: {e}"));
+            self.logic.trip_disk_fail_closed();
+            if let Err(fe) = self.flatten() {
+                log::error!("gagal menutup posisi: {fe}");
+                self.note_error("tutup posisi", &fe.to_string());
+            }
+            return false;
+        }
+        true
+    }
+
+    fn clear_position_state(&mut self) {
+        let Some(ref state_path) = self.logic.state_path else {
+            return;
+        };
+        let pos_path = position_state::companion_path(state_path);
+        if let Err(e) = OpenPositionState::clear(&pos_path) {
+            log::error!(
+                "gagal menghapus posisi terbuka {}: {e}; trading dihentikan",
+                pos_path.display()
+            );
+            self.note_error("state posisi", &format!("gagal menghapus: {e}"));
+            self.logic.trip_disk_fail_closed();
+        }
+    }
+
+    fn record_close_effects(&mut self, exit_px: Option<f64>) {
+        self.tracked_position = None;
+        self.journal.borrow_mut().record_close();
+        let is_stop = std::mem::take(&mut self.last_exit_was_stop);
+        let equity_after = exit_px
+            .and_then(|px| self.equity(px))
+            .map_or(f64::NAN, |gross| {
+                net_equity_value(gross, self.logic.accrued_sell_tax())
+            });
+        let equity_before = self.open_entry_equity.take().unwrap_or(equity_after);
+        let ts = self.exit_bar_ts_ns();
+        self.logic
+            .record_trade_exit(ts, is_stop, equity_before, equity_after);
+    }
+
+    fn submit_manual_sell(&mut self, qty: f64) -> anyhow::Result<()> {
+        if self.has_pending_sell() {
+            return Ok(());
+        }
+        let Some(q) = round_qty_down(qty, SIZE_PRECISION, MIN_QTY) else {
+            log::warn!("qty jual {qty} di bawah minimum; posisi dibersihkan");
+            self.recovered_position = None;
+            self.tracked_position = None;
+            self.pending_flatten_retry = false;
+            self.clear_position_state();
+            return Ok(());
+        };
+        let order = self.order().market(
+            self.instrument_id,
+            OrderSide::Sell,
+            Quantity::new(q, SIZE_PRECISION),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        self.submit_order(order, None, None, None)
+    }
+
     fn flatten(&mut self) -> anyhow::Result<()> {
+        if self.startup_blocked.is_some() {
+            log::warn!("startup terblokir: menolak penjualan saldo tidak tercatat");
+            return Ok(());
+        }
         self.pending_stop = None;
         self.clear_stop();
         self.cancel_all_orders(self.instrument_id, None, None, true, None)?;
+        if let Some(pos) = self.recovered_position.clone() {
+            return self.submit_manual_sell(pos.qty);
+        }
+        if self.synthetic_short_offset > 0.0 {
+            let qty = self
+                .tracked_position
+                .as_ref()
+                .map(|p| p.qty)
+                .unwrap_or_else(|| {
+                    (self.portfolio_net_qty() + self.synthetic_short_offset).max(0.0)
+                });
+            if qty < MIN_QTY {
+                return Ok(());
+            }
+            return self.submit_manual_sell(qty);
+        }
+        if self.portfolio().is_net_flat(&self.instrument_id) {
+            return Ok(());
+        }
         self.close_all_positions(self.instrument_id, None, None, None, None, None, None, None)
     }
 }
@@ -765,17 +1230,74 @@ nautilus_strategy!(EmaRiskStrategy, {
                 m.as_f64()
             }
         });
-        self.journal
-            .borrow_mut()
-            .record_fill(event.order_side == OrderSide::Buy, qty, px, fee);
+        let is_buy = event.order_side == OrderSide::Buy;
+        let sell_tax = if is_buy {
+            0.0
+        } else {
+            self.logic.record_sell_tax(qty * px)
+        };
+        {
+            let mut j = self.journal.borrow_mut();
+            j.record_fill(is_buy, qty, px, fee);
+            if sell_tax > 0.0 {
+                j.total_sell_tax += sell_tax;
+                j.open_cash -= sell_tax;
+            }
+        }
         self.notify_order(event.order_side, qty, Some(px), "terisi");
         if event.order_type == OrderType::StopMarket {
             self.journal.borrow_mut().stop_fills += 1;
+            self.last_exit_was_stop = true;
             self.clear_stop();
+        }
+        if event.order_side == OrderSide::Sell {
+            self.last_exit_px = Some(px);
+            if self.recovered_position.is_some() {
+                let finished = if let Some(ref mut pos) = self.recovered_position {
+                    pos.qty -= qty;
+                    pos.qty < MIN_QTY
+                } else {
+                    false
+                };
+                if finished {
+                    let net_pos = self.portfolio_net_qty();
+                    if net_pos < 0.0 {
+                        self.synthetic_short_offset = -net_pos;
+                    }
+                    self.recovered_position = None;
+                    self.pending_flatten_retry = false;
+                    self.clear_stop();
+                    self.clear_position_state();
+                    let exit_px = self.last_exit_px.take();
+                    self.record_close_effects(exit_px);
+                }
+            } else if self.synthetic_short_offset > 0.0 {
+                let finished = if let Some(ref mut pos) = self.tracked_position {
+                    pos.qty -= qty;
+                    pos.qty < MIN_QTY
+                } else {
+                    (self.portfolio_net_qty() + self.synthetic_short_offset) < MIN_QTY
+                };
+                if finished {
+                    let net_pos = self.portfolio_net_qty();
+                    self.synthetic_short_offset = (-net_pos).max(0.0);
+                    self.pending_flatten_retry = false;
+                    self.clear_stop();
+                    self.clear_position_state();
+                    let exit_px = self.last_exit_px.take();
+                    self.record_close_effects(exit_px);
+                }
+            }
             return;
         }
         if event.order_side != OrderSide::Buy {
             return;
+        }
+        self.last_exit_was_stop = false;
+        if self.open_entry_equity.is_none() {
+            self.open_entry_equity = self
+                .equity(px)
+                .map(|g| net_equity_value(g, self.logic.accrued_sell_tax()));
         }
         let Some(stop) = self.pending_stop else {
             return;
@@ -831,6 +1353,16 @@ nautilus_strategy!(EmaRiskStrategy, {
             self.stop_guard_tripped(&format!("timer konfirmasi gagal dipasang: {e}"));
             return;
         }
+        let pos = OpenPositionState {
+            qty: stop_qty,
+            entry_price: px,
+            stop_price: stop,
+            stop_order_id: Some(order.client_order_id().to_string()),
+        };
+        self.tracked_position = Some(pos.clone());
+        if !self.save_position_state(&pos) {
+            return;
+        }
         if let Err(e) = self.submit_order(order, None, None, None) {
             // Posisi tanpa stop tidak boleh dibiarkan: tutup segera.
             self.stop_guard_tripped(&format!("gagal dipasang: {e}"));
@@ -840,6 +1372,13 @@ nautilus_strategy!(EmaRiskStrategy, {
     fn on_order_accepted(&mut self, event: OrderAccepted) {
         if self.stop_state.on_accepted(&event.client_order_id) {
             self.clock().cancel_timer(STOP_CONFIRM_ALERT);
+            let updated = self.tracked_position.as_mut().map(|pos| {
+                pos.stop_order_id = Some(event.venue_order_id.to_string());
+                pos.clone()
+            });
+            if let Some(pos) = updated {
+                self.save_position_state(&pos);
+            }
         }
     }
 
@@ -852,8 +1391,17 @@ nautilus_strategy!(EmaRiskStrategy, {
     }
 
     fn on_position_closed(&mut self, _event: PositionClosed) {
+        if self.recovered_position.is_some()
+            || self.synthetic_short_offset > 0.0
+            || self.last_exit_px.is_none()
+        {
+            return;
+        }
+        self.pending_flatten_retry = false;
         self.clear_stop();
-        self.journal.borrow_mut().record_close();
+        self.clear_position_state();
+        let px = self.last_exit_px.take();
+        self.record_close_effects(px);
     }
 
     fn on_order_submitted(&mut self, event: OrderSubmitted) {
@@ -892,11 +1440,42 @@ impl Debug for EmaRiskStrategy {
 
 impl DataActor for EmaRiskStrategy {
     fn on_start(&mut self) -> anyhow::Result<()> {
+        if self.historical_warmup {
+            self.request_warmup_bars();
+        }
         self.subscribe_bars(self.bar_type, None, None);
+        if self.kill_poll && self.logic.has_state_file() {
+            self.clock().set_timer_ns(
+                KILL_POLL_ALERT,
+                DurationNanos::new(KILL_POLL_INTERVAL_NS),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )?;
+            self.kill_poll_armed = true;
+        }
+        Ok(())
+    }
+
+    fn on_historical_bars(&mut self, bars: &[Bar]) -> anyhow::Result<()> {
+        // Hanya mengisi EMA: tidak ada order, tidak menyentuh RiskGuard maupun file state.
+        let now = self.clock().timestamp_ns().as_u64();
+        let mut sorted: Vec<&Bar> = bars
+            .iter()
+            .filter(|b| now == 0 || b.ts_event.as_u64() <= now)
+            .collect();
+        sorted.sort_by_key(|b| b.ts_event);
+        for bar in sorted {
+            self.logic
+                .warm_up_bar(bar.close.as_f64(), bar.ts_event.as_u64());
+        }
         Ok(())
     }
 
     fn on_stop(&mut self) -> anyhow::Result<()> {
+        self.cancel_kill_poll();
         self.clear_stop();
         self.unsubscribe_bars(self.bar_type, None, None);
         Ok(())
@@ -904,7 +1483,7 @@ impl DataActor for EmaRiskStrategy {
 
     fn on_time_event(&mut self, event: &TimeEvent) -> anyhow::Result<()> {
         if event.name.as_str() == STOP_CONFIRM_ALERT {
-            let in_position = !self.portfolio().is_net_flat(&self.instrument_id);
+            let in_position = !self.is_flat();
             if !in_position || !self.stop_state.is_submitted() {
                 self.clear_stop();
             } else if self
@@ -913,11 +1492,17 @@ impl DataActor for EmaRiskStrategy {
             {
                 self.stop_guard_tripped("stop belum terkonfirmasi bursa dalam 10 detik");
             }
+        } else if event.name.as_str() == KILL_POLL_ALERT {
+            self.kill_poll();
         }
         Ok(())
     }
 
     fn on_bar(&mut self, bar: &Bar) -> anyhow::Result<()> {
+        // Bar yang sudah masuk lewat warmup historis tidak boleh dihitung dua kali di EMA.
+        if self.logic.is_seen_bar(bar.ts_event.as_u64()) {
+            return Ok(());
+        }
         let close = bar.close.as_f64();
         let Some(equity) = self.equity(close) else {
             log::warn!("akun belum tersedia; bar dilewati");
@@ -925,15 +1510,19 @@ impl DataActor for EmaRiskStrategy {
         };
         self.close_retries = 0;
         let now = self.clock().timestamp_ns().as_u64();
-        let in_position =
-            !self.portfolio().is_net_flat(&self.instrument_id) || self.has_pending_buy();
+        let in_position = !self.is_flat() || self.has_pending_buy();
         // ts_event = waktu tutup bar dari bursa; ts_init hanya waktu diterima.
         let bar_ts = bar.ts_event.as_u64();
         let action = self.logic.on_bar(close, bar_ts, now, equity, in_position);
+        let action = match (self.startup_blocked, action) {
+            (Some(reason), Action::Enter { .. }) => Action::Rejected(reason),
+            (_, other) => other,
+        };
         let killed = self.logic.is_killed();
+        let net_equity = net_equity_value(equity, self.logic.accrued_sell_tax());
         {
             let mut j = self.journal.borrow_mut();
-            j.equity.push((bar_ts, equity));
+            j.equity.push((bar_ts, net_equity));
             j.killed = killed;
         }
         self.metrics.on_bar(equity, in_position, killed, bar_ts);
@@ -959,6 +1548,7 @@ impl DataActor for EmaRiskStrategy {
                     return Ok(());
                 };
                 self.pending_stop = Some(stop);
+                self.open_entry_equity = Some(net_equity);
                 let order = self.order().market(
                     self.instrument_id,
                     OrderSide::Buy,
@@ -973,11 +1563,33 @@ impl DataActor for EmaRiskStrategy {
                 );
                 self.submit_order(order, None, None, None)
             }
-            Action::Exit | Action::Flatten => self.flatten(),
+            Action::Exit => {
+                if self.startup_blocked.is_some() {
+                    log::warn!(
+                        "startup terblokir: exit dilewati agar tidak menjual saldo tidak tercatat"
+                    );
+                    Ok(())
+                } else {
+                    self.flatten()
+                }
+            }
+            Action::Flatten => {
+                if self.startup_blocked.is_some() {
+                    log::warn!(
+                        "startup terblokir: flatten dilewati agar tidak menjual saldo tidak tercatat"
+                    );
+                    Ok(())
+                } else {
+                    self.pending_flatten_retry = true;
+                    self.flatten()
+                }
+            }
         }
     }
 
     fn on_reset(&mut self) -> anyhow::Result<()> {
+        self.cancel_kill_poll();
+        self.pending_flatten_retry = false;
         let was_killed = self.logic.is_killed();
         let was_blocked = self.logic.state_write_blocked;
         let state_path = self.logic.state_path.clone();
@@ -991,6 +1603,12 @@ impl DataActor for EmaRiskStrategy {
         logic.state_write_blocked = was_blocked;
         self.logic = logic;
         self.pending_stop = None;
+        self.recovered_position = None;
+        self.tracked_position = None;
+        self.synthetic_short_offset = 0.0;
+        self.open_entry_equity = None;
+        self.last_exit_was_stop = false;
+        self.last_exit_px = None;
         self.clear_stop();
         Ok(())
     }
@@ -1010,6 +1628,7 @@ mod tests {
             max_total_drawdown: 0.10,
             max_open_positions: 1,
             fee_rate: 0.001,
+            sell_tax_rate: 0.0,
         }
     }
 
@@ -1395,6 +2014,9 @@ mod tests {
             killed: false,
             account_baseline: Some(1_000.0),
             bot_capital: Some(1_000.0),
+            daily_utc_day: None,
+            daily_start_equity: None,
+            accrued_sell_tax: 0.0,
         };
         alive.save(&path).unwrap();
         let mut l = EmaRiskLogic::new(risk(), cfg())
@@ -1410,6 +2032,9 @@ mod tests {
             killed: true,
             account_baseline: Some(1_000.0),
             bot_capital: Some(1_000.0),
+            daily_utc_day: None,
+            daily_start_equity: None,
+            accrued_sell_tax: 0.0,
         };
         dead.save(&path).unwrap();
         let mut l = EmaRiskLogic::new(risk(), cfg())
@@ -1523,6 +2148,9 @@ mod tests {
             killed: true,
             account_baseline: Some(10_000.0),
             bot_capital: Some(1_000.0),
+            daily_utc_day: None,
+            daily_start_equity: None,
+            accrued_sell_tax: 0.0,
         }
         .save(&path)
         .unwrap();
@@ -1547,6 +2175,9 @@ mod tests {
             killed: true,
             account_baseline: Some(1_000.0),
             bot_capital: Some(1_000.0),
+            daily_utc_day: None,
+            daily_start_equity: None,
+            accrued_sell_tax: 0.0,
         }
         .save(&path2)
         .unwrap();
@@ -1837,5 +2468,211 @@ mod tests {
             !StopState::None.lost(&oid("S-1"), true),
             "setelah exit/flatten (state None) pembatalan stop bukan alarm"
         );
+    }
+
+    #[test]
+    fn daily_loss_persists_same_day_and_resets_next_day() {
+        let dir = state_dir("daily-loss-persist");
+        let path = dir.join("risk.toml");
+        let day = SECS_PER_DAY * NANOS_PER_SEC;
+        let d0 = (T0 / day) * day;
+
+        let mut l = EmaRiskLogic::new(risk(), cfg()).with_state_file(&path);
+        for (i, p) in DOWN_THEN_UP[..6].iter().enumerate() {
+            let ts = d0 + i as u64 * H;
+            l.on_bar(*p, ts, ts, 1_000.0, false);
+        }
+        // Rugi 1,5% hari itu -> tersimpan dengan daily_utc_day & daily_start_equity = 1000.
+        l.on_bar(98.0, d0 + 6 * H, d0 + 6 * H, 985.0, false);
+        let saved = RiskState::load(&path).unwrap().unwrap();
+        assert_eq!(saved.daily_utc_day, Some(utc_day(d0)));
+        assert_eq!(saved.daily_start_equity, Some(1_000.0));
+
+        // Restart di hari UTC yang sama, rugi tambahan 0,6% (total 2,1%) -> ditolak.
+        let mut l2 = EmaRiskLogic::new(risk(), cfg()).with_state_file(&path);
+        for (i, p) in DOWN_THEN_UP[..6].iter().enumerate() {
+            let ts = d0 + (7 + i as u64) * H;
+            l2.on_bar(*p, ts, ts, 985.0, false);
+        }
+        let ts = d0 + 13 * H;
+        assert_eq!(
+            l2.on_bar(110.0, ts, ts, 979.0, false),
+            Action::Rejected("batas rugi harian tercapai")
+        );
+        assert!(!l2.is_killed());
+
+        // Restart di hari UTC berikutnya -> batas harian mulai ulang dari 979.
+        let mut l3 = EmaRiskLogic::new(risk(), cfg()).with_state_file(&path);
+        let d1 = d0 + day;
+        for (i, p) in DOWN_THEN_UP[..6].iter().enumerate() {
+            let ts = d1 + i as u64 * H;
+            l3.on_bar(*p, ts, ts, 979.0, false);
+        }
+        assert!(matches!(
+            l3.on_bar(110.0, d1 + 6 * H, d1 + 6 * H, 979.0, false),
+            Action::Enter { .. }
+        ));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn legacy_state_loads_and_bad_daily_or_tax_fields_fail_closed() {
+        let dir = state_dir("daily-tax-validate");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Format lama tanpa daily_utc_day, daily_start_equity, dan accrued_sell_tax.
+        let legacy = dir.join("legacy.toml");
+        std::fs::write(&legacy, "start_equity = 1000.0\nkilled = false\n").unwrap();
+        let mut l = EmaRiskLogic::new(risk(), cfg()).with_state_file(&legacy);
+        let acts = feed(&mut l, &DOWN_THEN_UP, 1_000.0, false);
+        assert!(
+            acts.iter().any(|a| matches!(a, Action::Enter { .. })),
+            "{acts:?}"
+        );
+        assert!(!l.is_killed());
+
+        for (idx, bad) in [
+            "start_equity = 1000.0\nkilled = false\ndaily_utc_day = 20000\n",
+            "start_equity = 1000.0\nkilled = false\ndaily_start_equity = 1000.0\n",
+            "start_equity = 1000.0\nkilled = false\ndaily_utc_day = 20000\ndaily_start_equity = 0.0\n",
+            "start_equity = 1000.0\nkilled = false\ndaily_utc_day = 20000\ndaily_start_equity = -10.0\n",
+            "start_equity = 1000.0\nkilled = false\ndaily_utc_day = 20000\ndaily_start_equity = nan\n",
+            "start_equity = 1000.0\nkilled = false\ndaily_utc_day = 20000\ndaily_start_equity = inf\n",
+            "start_equity = 1000.0\nkilled = false\naccrued_sell_tax = -0.01\n",
+            "start_equity = 1000.0\nkilled = false\naccrued_sell_tax = nan\n",
+            "start_equity = 1000.0\nkilled = false\naccrued_sell_tax = inf\n",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let p = dir.join(format!("bad_{idx}.toml"));
+            std::fs::write(&p, bad).unwrap();
+            let mut bl = EmaRiskLogic::new(risk(), cfg()).with_state_file(&p);
+            assert_eq!(bl.on_bar(100.0, T0, T0, 1_000.0, true), Action::Flatten, "{bad}");
+            assert!(bl.is_killed(), "{bad}");
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), bad);
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn sell_tax_persists_across_restart_and_trips_drawdown_kill() {
+        let dir = state_dir("sell-tax-persist");
+        let path = dir.join("risk.toml");
+        let mut r = risk();
+        r.sell_tax_rate = 0.01;
+        let mut l = EmaRiskLogic::new(r, cfg()).with_state_file(&path);
+        l.on_bar(100.0, T0, T0, 1_000.0, false);
+        let tax = l.record_sell_tax(5_000.0);
+        assert!((tax - 50.0).abs() < 1e-12);
+        assert!((l.accrued_sell_tax() - 50.0).abs() < 1e-12);
+        let saved = RiskState::load(&path).unwrap().unwrap();
+        assert!((saved.accrued_sell_tax - 50.0).abs() < 1e-12);
+
+        // Restart: saldo bruto tetap 1.000, pajak 50 sudah terutang -> net = 950.
+        let mut l2 = EmaRiskLogic::new(r, cfg()).with_state_file(&path);
+        l2.on_bar(100.0, T0 + H, T0 + H, 1_000.0, false);
+        assert!((l2.accrued_sell_tax() - 50.0).abs() < 1e-12);
+        assert!(!l2.is_killed());
+        // Tambah pajak 50 lagi (total 100 dari 1.000 bruto = 10% drawdown) -> kill.
+        l2.record_sell_tax(5_000.0);
+        assert_eq!(
+            l2.on_bar(100.0, T0 + 2 * H, T0 + 2 * H, 1_000.0, true),
+            Action::Flatten
+        );
+        assert!(l2.is_killed());
+
+        // Pajak sebelum bar pertama juga ikut masuk saat inisialisasi guard.
+        let pre = dir.join("pre_tax.toml");
+        let mut l3 = EmaRiskLogic::new(r, cfg()).with_state_file(&pre);
+        assert!((l3.record_sell_tax(2_000.0) - 20.0).abs() < 1e-12);
+        assert!((l3.accrued_sell_tax() - 20.0).abs() < 1e-12);
+        l3.on_bar(100.0, T0, T0, 1_000.0, false);
+        assert!((l3.accrued_sell_tax() - 20.0).abs() < 1e-12);
+        assert!((RiskState::load(&pre).unwrap().unwrap().accrued_sell_tax - 20.0).abs() < 1e-12);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn entry_brake_persists_blocks_only_entry_and_corrupt_file_fails_closed() {
+        let dir = state_dir("entry-brake");
+        let path = dir.join("risk.toml");
+        let brake_path = brake::companion_path(&path);
+        let mut c = cfg();
+        c.brake_enabled = true;
+        c.brake = bot_core::brake::EntryBrakeConfig {
+            cooldown_bars: 1,
+            stop_streak_count: 2,
+            stop_streak_window: 24,
+            stop_streak_lock: 12,
+            dd_window_bars: 72,
+            dd_min_trades: 3,
+            dd_threshold: 0.05,
+            dd_lock_bars: 24,
+        };
+
+        // 2 stop dalam 24 jam memicu kunci 12 bar (berikut bar stop terakhir = +13).
+        let mut l = EmaRiskLogic::new(risk(), c.clone()).with_state_file(&path);
+        l.record_trade_exit(T0, true, 1_000.0, 990.0);
+        l.record_trade_exit(T0 + 2 * H, true, 990.0, 980.0);
+        assert!(brake_path.exists());
+
+        // Restart di tengah kunci: entry ditolak, exit/flatten tetap jalan.
+        let mut l2 = EmaRiskLogic::new(risk(), c.clone()).with_state_file(&path);
+        let warm_start = T0 + 8 * H;
+        for (i, p) in DOWN_THEN_UP[..6].iter().enumerate() {
+            let ts = warm_start + i as u64 * H;
+            l2.on_bar(*p, ts, ts, 980.0, false);
+        }
+        // T0 + 14*H = bar_exit2 + 12 (< +13): masih terkunci.
+        let locked_ts = T0 + 14 * H;
+        assert_eq!(
+            l2.on_bar(110.0, locked_ts, locked_ts, 980.0, false),
+            Action::Rejected("stop beruntun, entry dikunci")
+        );
+        // Posisi terbuka tetap bisa exit saat cross down meski entry terkunci.
+        let mut exited = false;
+        for (i, p) in [120.0, 90.0, 70.0].iter().enumerate() {
+            let ts = locked_ts + (i as u64 + 1) * H;
+            if l2.on_bar(*p, ts, ts, 980.0, true) == Action::Exit {
+                exited = true;
+            }
+        }
+        assert!(exited, "exit tidak boleh terblokir oleh rem entry");
+
+        // Setelah batas kunci lewat (T0 + 15*H = bar_exit2 + 13): entry boleh lagi.
+        let mut l3 = EmaRiskLogic::new(risk(), c.clone()).with_state_file(&path);
+        let ok_start = T0 + 9 * H;
+        for (i, p) in DOWN_THEN_UP[..6].iter().enumerate() {
+            let ts = ok_start + i as u64 * H;
+            l3.on_bar(*p, ts, ts, 980.0, false);
+        }
+        assert!(matches!(
+            l3.on_bar(110.0, T0 + 15 * H, T0 + 15 * H, 980.0, false),
+            Action::Enter { .. }
+        ));
+
+        // File brake_state.toml rusak -> fail-closed.
+        let bad_dir = state_dir("entry-brake-corrupt");
+        let bad_risk = bad_dir.join("risk.toml");
+        let bad_brake = brake::companion_path(&bad_risk);
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        std::fs::write(&bad_brake, "exits = bukan-list").unwrap();
+        let mut l_bad = EmaRiskLogic::new(risk(), c.clone()).with_state_file(&bad_risk);
+        assert_eq!(l_bad.on_bar(100.0, T0, T0, 1_000.0, true), Action::Flatten);
+        assert!(l_bad.is_killed());
+
+        // return_pct NaN di brake_state.toml juga fail-closed.
+        std::fs::write(
+            &bad_brake,
+            "[[exits]]\nbar_index = 1\nis_stop = false\nreturn_pct = nan\n",
+        )
+        .unwrap();
+        let mut l_nan = EmaRiskLogic::new(risk(), c).with_state_file(&bad_risk);
+        assert_eq!(l_nan.on_bar(100.0, T0, T0, 1_000.0, true), Action::Flatten);
+        assert!(l_nan.is_killed());
+
+        std::fs::remove_dir_all(dir).ok();
+        std::fs::remove_dir_all(bad_dir).ok();
     }
 }

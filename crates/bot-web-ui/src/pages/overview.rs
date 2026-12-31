@@ -71,9 +71,11 @@ fn headline_view(ctx: Ctx) -> impl IntoView {
 }
 
 fn can_kill(s: &StateView) -> bool {
-    s.state_available
-        && s.risk_state.as_ref().is_some_and(|r| !r.killed)
-        && !s.csrf_token.is_empty()
+    let ok = match &s.risk_state {
+        Some(r) => !r.killed,
+        None => s.state_status == "missing",
+    };
+    ok && !s.csrf_token.is_empty()
 }
 
 fn risk_facts(s: StateView) -> impl IntoView {
@@ -88,7 +90,13 @@ fn risk_facts(s: StateView) -> impl IntoView {
     view! {
         <dl class="facts">
             {fact("Kill switch", kill_text)}
-            {fact("Modal awal (start_equity)", rs.as_ref().map_or("-".to_string(), |r| format::usdt(r.start_equity)))}
+            {fact("Modal awal (start_equity)", rs.as_ref().map_or("-".to_string(), |r| {
+                if r.killed && r.start_equity == 0.0 {
+                    "Belum tercatat (kill sebelum bar pertama)".to_string()
+                } else {
+                    format::usdt(r.start_equity)
+                }
+            }))}
             {fact("Baseline akun", money(rs.as_ref().and_then(|r| r.account_baseline), "Tidak dipakai"))}
             {fact("Modal bot (bot_capital)", money(rs.as_ref().and_then(|r| r.bot_capital), "Tidak diset"))}
             {fact("Batas rugi harian (konfigurasi)", format::percent(s.risk.max_daily_loss))}
@@ -113,7 +121,7 @@ fn KillSwitch(dialog: NodeRef<html::Dialog>) -> impl IntoView {
             "Konfirmasi dua langkah diperlukan sebelum menulis killed = true."
         }
         _ => {
-            "Kill switch dinonaktifkan sampai file state valid tersedia. Dashboard tidak mengarang ekuitas."
+            "Kill switch dinonaktifkan sampai file state valid tersedia. Sebelum bar pertama (file belum ada) kill switch tetap dapat dipakai. Dashboard tidak mengarang ekuitas."
         }
     };
     view! {
@@ -190,7 +198,7 @@ fn KillDialog(dialog: NodeRef<html::Dialog>, notice: RwSignal<Option<String>>) -
             match api::kill().await {
                 Ok(_) => {
                     notice.set(Some(
-                        "Kill switch berhasil diaktifkan (killed = true ditulis secara atomik). Posisi terbuka akan ditutup (Action::Flatten) pada bar berikutnya.".to_string(),
+                        "Kill switch berhasil diaktifkan (killed = true ditulis secara atomik). Posisi terbuka akan ditutup (Action::Flatten) dalam beberapa detik (cek tiap 5 detik).".to_string(),
                     ));
                     close();
                     reset();
@@ -217,7 +225,7 @@ fn KillDialog(dialog: NodeRef<html::Dialog>, notice: RwSignal<Option<String>>) -
                     "Tindakan ini menulis " <code>"killed = true"</code>
                     " secara atomik ke file state risiko. Seluruh entry baru akan diblokir dan posisi terbuka akan ditutup ("
                     <code>"Action::Flatten"</code>
-                    ") pada bar berikutnya. Tidak tersedia tombol untuk membatalkan lewat dashboard."
+                    ") dalam beberapa detik (cek tiap 5 detik). Tidak tersedia tombol untuk membatalkan lewat dashboard."
                 </p>
                 <div class="field">
                     <label for="kill-input">"Ketik " <code>"KILL"</code> " untuk mengonfirmasi"</label>
@@ -241,7 +249,7 @@ fn KillDialog(dialog: NodeRef<html::Dialog>, notice: RwSignal<Option<String>>) -
                         on:change=move |ev| checked.set(event_target_checked(&ev))
                     />
                     <label for="kill-check">
-                        "Saya memahami kill switch memblokir entry baru, menutup posisi terbuka (Action::Flatten) pada bar berikutnya, dan tidak dapat di-reset lewat antarmuka web."
+                        "Saya memahami kill switch memblokir entry baru, menutup posisi terbuka (Action::Flatten) dalam beberapa detik (cek tiap 5 detik), dan tidak dapat di-reset lewat antarmuka web."
                     </label>
                 </div>
                 <p id="kill-error" class="form-error" tabindex="-1" node_ref=error_ref hidden=move || error.get().is_none()>
@@ -346,7 +354,7 @@ pub fn Overview() -> impl IntoView {
             <section class="alarm" aria-labelledby="alarm-h">
                 <h2 id="alarm-h" class="alarm-title">"Kill switch aktif"</h2>
                 <p>
-                    "Kill switch sudah aktif pada file state risiko. Seluruh entry baru diblokir dan posisi terbuka ditutup (Action::Flatten) pada bar berikutnya hingga di-reset manual pada host."
+                    "Kill switch sudah aktif pada file state risiko. Seluruh entry baru diblokir dan posisi terbuka ditutup (Action::Flatten) dalam beberapa detik (cek tiap 5 detik) hingga di-reset manual pada host."
                 </p>
             </section>
         </Show>

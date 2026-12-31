@@ -23,7 +23,7 @@ Ini bukan nasihat keuangan, dan tidak ada strategi yang dijamin untung.
 | `docs/BUILD_PLAN.md` | Fase 0–5 dengan syarat lulus |
 | `docs/PROMPTS.md` | Prompt siap tempel untuk tiap fase |
 | `docs/DEPENDENCIES.md` | Apa yang dipasang di Windows, macOS, Linux, dan cara mengeceknya |
-| `crates/bot-core` | Konfigurasi, RiskGuard, indikator, fitur v2, backtest sederhana (teruji) |
+| `crates/bot-core` | Konfigurasi, RiskGuard (batas harian, pajak jual), rem entry, state posisi, indikator, fitur v2, backtest sederhana (teruji) |
 | `crates/bot-db` | Akses PostgreSQL runtime (sqlx 0.8.6) dan sinkronisasi state risiko |
 | `crates/bot-notify` | Notifikasi Telegram non-blocking (`teloxide`) |
 | `crates/bot-engine` | Engine NautilusTrader + adapter Bybit (mode demo) |
@@ -91,7 +91,7 @@ menjalankan `scripts/build-web-ui.sh`. Fitur keamanan yang aktif:
 | `GET /api/status` | Sesi | `mode`, `symbol`, `timeframe`, `live_trading` (`401` bila belum login) |
 | `GET /api/state` | Sesi | Info sesi/CSRF, ringkasan risiko/strategi, status & isi `risk_state`, `db_connected` nyata (`401`) |
 | `GET /api/positions`, `/api/pnl`, `/api/trades`, `/api/audit` | Sesi | Data baca-saja dari PostgreSQL (`400`/`401`/`503` bila DB tidak tersedia) |
-| `POST /api/kill` | Sesi + CSRF | Aktifkan `killed = true` atomik (`400`/`401`/`403`/`409`/`415`/`422`/`500`/`503`) |
+| `POST /api/kill` | Sesi + CSRF | Aktifkan `killed = true` atomik (membuat file state bila belum ada sebelum bar pertama) (`400`/`401`/`403`/`415`/`422`/`500`/`503`) |
 | `POST /api/logout` | Sesi + CSRF | Hapus sesi dan cookie (`Max-Age=0`) (`401`/`403`/`415`) |
 
 Header `Host`/URI authority yang kosong, ganda, tidak valid, atau non-loopback ditolak `403` pada semua

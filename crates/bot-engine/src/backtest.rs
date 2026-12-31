@@ -30,14 +30,17 @@ pub struct Report {
     pub bars: usize,
     pub start_equity: f64,
     pub end_equity: f64,
-    /// Setelah biaya.
+    /// Setelah biaya dan pajak jual.
     pub net_pnl: f64,
     pub return_pct: f64,
+    /// Return beli lalu simpan (setelah biaya masuk/keluar dan pajak jual).
+    pub buy_and_hold_return_pct: f64,
     /// Posisi yang sudah ditutup.
     pub trades: usize,
     pub wins: usize,
     pub win_rate: f64,
     pub total_fees: f64,
+    pub total_sell_tax: f64,
     pub traded_notional: f64,
     pub max_drawdown_pct: f64,
     pub sharpe: f64,
@@ -57,6 +60,12 @@ impl fmt::Display for Report {
             self.net_pnl, self.return_pct
         )?;
         writeln!(f, "Total biaya         : {:.2} USDT", self.total_fees)?;
+        writeln!(f, "Total pajak jual    : {:.2} USDT", self.total_sell_tax)?;
+        writeln!(
+            f,
+            "Beli lalu simpan    : {:+.2}%",
+            self.buy_and_hold_return_pct
+        )?;
         writeln!(f, "Volume ditradingkan : {:.2} USDT", self.traded_notional)?;
         writeln!(
             f,
@@ -148,6 +157,7 @@ pub fn run(cfg: &BotConfig, bars: Vec<Bar>) -> anyhow::Result<Report> {
         journal.clone(),
     ))?;
     let n_bars = bars.len();
+    let first_close = bars[0].close.as_f64();
     let last_close = bars[n_bars - 1].close.as_f64();
     engine.add_data(bars.into_iter().map(Data::Bar).collect(), None, true, true)?;
     engine.run(None, None, None, false)?;
@@ -161,12 +171,21 @@ pub fn run(cfg: &BotConfig, bars: Vec<Bar>) -> anyhow::Result<Report> {
             m.as_f64()
         }
     };
-    let end_equity = match cache.account_for_venue(&instrument_id.venue) {
+    let gross_end_equity: f64 = match cache.account_for_venue(&instrument_id.venue) {
         Some(acc) => acc.balances_total().values().map(to_usdt).sum(),
         None => anyhow::bail!("akun backtest tidak ditemukan"),
     };
 
     let j = journal.borrow();
+    let end_equity = (gross_end_equity - j.total_sell_tax).max(0.0);
+    let buy_and_hold_return_pct = if first_close > 0.0 {
+        ((last_close * (1.0 - cfg.risk.fee_rate - cfg.risk.sell_tax_rate))
+            / (first_close * (1.0 + cfg.risk.fee_rate))
+            - 1.0)
+            * 100.0
+    } else {
+        0.0
+    };
     let curve: Vec<f64> = j.equity.iter().map(|(_, e)| *e).collect();
     let trades = j.trade_pnls.len();
     let wins = j.trade_pnls.iter().filter(|p| **p > 0.0).count();
@@ -176,6 +195,7 @@ pub fn run(cfg: &BotConfig, bars: Vec<Bar>) -> anyhow::Result<Report> {
         end_equity,
         net_pnl: end_equity - start,
         return_pct: (end_equity / start - 1.0) * 100.0,
+        buy_and_hold_return_pct,
         trades,
         wins,
         win_rate: if trades > 0 {
@@ -184,6 +204,7 @@ pub fn run(cfg: &BotConfig, bars: Vec<Bar>) -> anyhow::Result<Report> {
             0.0
         },
         total_fees: j.fees,
+        total_sell_tax: j.total_sell_tax,
         traded_notional: j.notional,
         max_drawdown_pct: max_drawdown_pct(&curve),
         sharpe: sharpe(&curve),
@@ -211,6 +232,7 @@ mod tests {
                 max_total_drawdown,
                 max_open_positions: 1,
                 fee_rate: 0.001,
+                sell_tax_rate: 0.0,
             },
             strategy: StrategyConfig {
                 ema_fast: 3,
@@ -311,5 +333,67 @@ mod tests {
         let r = run(&cfg(0.02, 0.01), bars(&p)).unwrap();
         assert!(r.killed, "{r:?}");
         assert_eq!(r.trades, 1, "tidak boleh entry lagi setelah kill: {r:?}");
+    }
+
+    #[test]
+    fn backtest_sell_tax_and_buy_and_hold() {
+        let prices = cycles(3);
+        let first = prices[0];
+        let last = *prices.last().unwrap();
+        let no_tax = run(&cfg(0.005, 0.10), bars(&prices)).unwrap();
+        assert_eq!(no_tax.total_sell_tax, 0.0);
+        let expected_bh_no_tax = ((last * (1.0 - 0.001)) / (first * (1.0 + 0.001)) - 1.0) * 100.0;
+        assert!((no_tax.buy_and_hold_return_pct - expected_bh_no_tax).abs() < 1e-9);
+
+        let mut c = cfg(0.005, 0.10);
+        c.risk.sell_tax_rate = 0.01;
+        let with_tax = run(&c, bars(&prices)).unwrap();
+        assert!(with_tax.total_sell_tax > 0.0, "{with_tax:?}");
+        assert!(with_tax.end_equity < no_tax.end_equity);
+        assert!(with_tax.buy_and_hold_return_pct < no_tax.buy_and_hold_return_pct);
+        let expected_bh_tax =
+            ((last * (1.0 - 0.001 - 0.01)) / (first * (1.0 + 0.001)) - 1.0) * 100.0;
+        assert!((with_tax.buy_and_hold_return_pct - expected_bh_tax).abs() < 1e-9);
+        assert!((with_tax.net_pnl - (with_tax.end_equity - with_tax.start_equity)).abs() < 1e-6);
+        let rendered = format!("{with_tax}");
+        assert!(rendered.contains("Total pajak jual"));
+        assert!(rendered.contains("Beli lalu simpan"));
+        assert!(!rendered.contains('\u{2014}'));
+    }
+
+    #[test]
+    fn phase1_btc_1h_backtest_unchanged_without_tax_or_brake() {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/BTCUSDT_1h.csv");
+        let cfg = BotConfig {
+            mode: bot_core::config::Mode::Backtest,
+            symbol: "BTCUSDT".into(),
+            timeframe: "1h".into(),
+            risk: RiskConfig {
+                risk_per_trade: 0.005,
+                max_daily_loss: 0.02,
+                max_total_drawdown: 0.10,
+                max_open_positions: 1,
+                fee_rate: 0.001,
+                sell_tax_rate: 0.0,
+            },
+            strategy: StrategyConfig::default(),
+        };
+        let bt = data::bar_type(data::instrument_id(&cfg.symbol));
+        let csv = std::fs::read_to_string(path).unwrap();
+        let bars = data::parse_csv(&csv, bt).unwrap();
+        let r = run(&cfg, bars).unwrap();
+        assert_eq!(r.trades, 104, "{r:?}");
+        assert!(
+            (r.net_pnl - (-1002.60)).abs() < 0.05,
+            "net_pnl={}",
+            r.net_pnl
+        );
+        assert!(
+            (r.total_fees - 447.65).abs() < 0.05,
+            "fees={}",
+            r.total_fees
+        );
+        assert_eq!(r.total_sell_tax, 0.0);
     }
 }

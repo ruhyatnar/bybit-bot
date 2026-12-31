@@ -9,15 +9,16 @@
 //! Jalankan: cargo run -p bot-engine -- config/bot.toml
 //! Backtest: set mode = "backtest" di config; data dari [strategy].data_path.
 
-use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
+use std::{cell::RefCell, path::Path, rc::Rc, sync::Arc, time::Duration};
 
 use bot_core::config::{BotConfig, Mode};
 use bot_engine::{
-    backtest, data,
+    StartupPosition, backtest, data,
     metrics::{self, Metrics},
+    reconcile,
     strategy::{EmaRiskStrategy, Journal},
 };
-use bot_notify::Notifier;
+use bot_notify::{Event, Notifier};
 use nautilus_bybit::{
     common::enums::{BybitEnvironment, BybitProductType},
     config::{BybitDataClientConfig, BybitExecutionClientConfig},
@@ -69,6 +70,16 @@ async fn main() -> anyhow::Result<()> {
     let env = bybit_environment(mode)?;
     eprintln!("bot-engine: mode {mode:?}, simbol {}", cfg.symbol);
 
+    // 2A.2: cocokkan saldo & stop order di bursa sebelum LiveNode berjalan.
+    let startup_position = reconcile::reconcile_on_startup(
+        env,
+        &cfg.symbol,
+        Path::new(&cfg.strategy.state_path),
+        cfg.strategy.stop_loss_pct,
+    )
+    .await?;
+    eprintln!("bot-engine: rekonsiliasi startup selesai: {startup_position:?}");
+
     let instrument = data::spot_instrument(&cfg.symbol)?;
     let instrument_id = instrument.id();
     let data_config = BybitDataClientConfig {
@@ -104,6 +115,12 @@ async fn main() -> anyhow::Result<()> {
     metrics::spawn_from_env(metrics.clone()).await;
     let notifier = Notifier::from_env();
     notifier.spawn_heartbeat(HEARTBEAT);
+    if let StartupPosition::Blocked(reason) = &startup_position {
+        notifier.send(Event::Error {
+            context: "rekonsiliasi startup".into(),
+            message: format!("entry diblokir tanpa menjual aset: {reason}"),
+        });
+    }
 
     let strategy = EmaRiskStrategy::new(
         instrument_id,
@@ -116,6 +133,9 @@ async fn main() -> anyhow::Result<()> {
     )
     .with_state_file(&cfg.strategy.state_path)
     .with_bot_capital(cfg.strategy.bot_capital)
+    .with_historical_warmup(true)
+    .with_kill_poll(true)
+    .with_startup_position(startup_position)
     .with_observability(metrics, notifier, mode.as_str());
     node.add_strategy(strategy)?;
     node.run().await?;

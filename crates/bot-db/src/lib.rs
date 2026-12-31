@@ -238,9 +238,16 @@ pub async fn latest_risk_snapshot(pool: &PgPool) -> DbResult<Option<RiskSnapshot
     .await
 }
 
-/// Snapshot baru hanya bila state berubah dari yang terakhir dicatat.
+/// Snapshot baru hanya bila kolom yang tersimpan di DB (`start_equity`, `killed`,
+/// `account_baseline`, `bot_capital`) berubah, supaya field lain seperti batas harian (2A.5)
+/// atau pajak terutang (2A.6) tidak menggandakan baris saat restart.
 pub fn should_record(last: Option<&RiskState>, now: &RiskState) -> bool {
-    last.is_none_or(|l| l != now)
+    last.is_none_or(|l| {
+        l.start_equity != now.start_equity
+            || l.killed != now.killed
+            || l.account_baseline != now.account_baseline
+            || l.bot_capital != now.bot_capital
+    })
 }
 
 /// Tugas latar: tiap `every`, baca file state (hanya baca, tanpa kunci dan tanpa menulis) lalu
@@ -258,6 +265,9 @@ pub fn spawn_risk_state_sync(
                 killed: r.killed,
                 account_baseline: r.account_baseline,
                 bot_capital: r.bot_capital,
+                daily_utc_day: None,
+                daily_start_equity: None,
+                accrued_sell_tax: 0.0,
             }),
             Ok(None) => None,
             Err(e) => {
@@ -358,6 +368,9 @@ mod tests {
             killed,
             account_baseline: Some(1500.0),
             bot_capital: Some(1000.0),
+            daily_utc_day: None,
+            daily_start_equity: None,
+            accrued_sell_tax: 0.0,
         }
     }
 
@@ -376,6 +389,12 @@ mod tests {
         assert!(should_record(None, &a));
         assert!(!should_record(Some(&a), &a));
         assert!(should_record(Some(&a), &state(true)));
+        // Perubahan field non-DB (harian/pajak) tidak boleh menggandakan baris snapshot.
+        let mut with_daily = a;
+        with_daily.daily_utc_day = Some(20_000);
+        with_daily.daily_start_equity = Some(995.0);
+        with_daily.accrued_sell_tax = 12.5;
+        assert!(!should_record(Some(&a), &with_daily));
     }
 
     #[tokio::test]
@@ -534,6 +553,9 @@ mod tests {
             killed: false,
             account_baseline: Some(1500.0),
             bot_capital: Some(1000.0),
+            daily_utc_day: None,
+            daily_start_equity: None,
+            accrued_sell_tax: 0.0,
         };
         s.save(&path).unwrap();
         let every = Duration::from_millis(50);

@@ -155,6 +155,9 @@ async fn state_with_valid_and_missing_file_match_dtos() {
         killed: false,
         account_baseline: Some(5000.0),
         bot_capital: Some(1000.0),
+        daily_utc_day: None,
+        daily_start_equity: None,
+        accrued_sell_tax: 0.0,
     }
     .save(dir.0.join("risk_state.toml"))
     .unwrap();
@@ -206,6 +209,9 @@ async fn kill_and_logout_match_dtos() {
         killed: false,
         account_baseline: None,
         bot_capital: None,
+        daily_utc_day: None,
+        daily_start_equity: None,
+        accrued_sell_tax: 0.0,
     }
     .save(dir.0.join("risk_state.toml"))
     .unwrap();

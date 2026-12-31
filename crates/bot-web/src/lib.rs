@@ -707,8 +707,7 @@ async fn kill_handler(State(s): State<AppState>, req: Request) -> Response {
             bot_capital: updated.bot_capital,
         })
         .into_response(),
-        Err(err @ KillError::Missing) => api_error(StatusCode::CONFLICT, err.safe_message()),
-        Err(err @ (KillError::Unsafe | KillError::Corrupt)) => {
+        Err(err @ (KillError::Missing | KillError::Unsafe | KillError::Corrupt)) => {
             api_error(StatusCode::UNPROCESSABLE_ENTITY, err.safe_message())
         }
         Err(err @ KillError::Busy) => {

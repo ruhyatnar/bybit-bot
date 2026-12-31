@@ -1,6 +1,8 @@
 use serde::Deserialize;
 use std::path::Path;
 
+use crate::brake::EntryBrakeConfig;
+
 /// Mode jalan bot. Bawaannya Demo; Live harus dinyalakan dengan sengaja dua kali.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -53,6 +55,12 @@ pub struct StrategyConfig {
     /// Kosong = pakai seluruh ekuitas akun (perilaku bawaan).
     #[serde(default)]
     pub bot_capital: Option<f64>,
+    /// Aktifkan rem entry (2A.7): jeda setelah keluar, kunci stop beruntun, kunci drawdown bergulir.
+    #[serde(default)]
+    pub brake_enabled: bool,
+    /// Parameter rem entry (2A.7); hanya menahan entry baru, tidak pernah menahan keluar/stop/kill.
+    #[serde(default)]
+    pub brake: EntryBrakeConfig,
 }
 
 impl Default for StrategyConfig {
@@ -66,6 +74,8 @@ impl Default for StrategyConfig {
             data_path: "data/BTCUSDT_1h.csv".into(),
             state_path: "state/risk_state.toml".into(),
             bot_capital: None,
+            brake_enabled: false,
+            brake: EntryBrakeConfig::default(),
         }
     }
 }
@@ -81,6 +91,9 @@ pub struct RiskConfig {
     pub max_open_positions: u32,
     /// Biaya per order (Bybit spot non-VIP 0,1% = 0.001).
     pub fee_rate: f64,
+    /// Pajak jual kripto atas nilai jual (PPh 22 bursa luar negeri, 0.01 = 1%; tidak dipotong bursa).
+    #[serde(default)]
+    pub sell_tax_rate: f64,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -133,6 +146,11 @@ impl BotConfig {
         if !(0.0..0.01).contains(&r.fee_rate) {
             return Err(ConfigError::Risk("fee_rate harus di antara 0 dan 0.01"));
         }
+        if !(r.sell_tax_rate.is_finite() && (0.0..=0.05).contains(&r.sell_tax_rate)) {
+            return Err(ConfigError::Risk(
+                "sell_tax_rate harus di antara 0 dan 0.05",
+            ));
+        }
         let s = &self.strategy;
         if s.ema_fast == 0 || s.ema_fast >= s.ema_slow {
             return Err(ConfigError::Strategy(
@@ -161,6 +179,9 @@ impl BotConfig {
             return Err(ConfigError::Strategy(
                 "bot_capital harus bilangan berhingga > 0",
             ));
+        }
+        if let Err(msg) = s.brake.validate() {
+            return Err(ConfigError::Strategy(msg));
         }
         Ok(())
     }
@@ -266,7 +287,7 @@ mod tests {
         let cfg = BotConfig::from_toml_str(EXAMPLE).unwrap();
         assert_eq!(cfg.strategy.bot_capital, None);
 
-        let s = format!("{EXAMPLE}\nbot_capital = 500.0\n");
+        let s = EXAMPLE.replace("# bot_capital = 1000.0", "bot_capital = 500.0");
         let cfg = BotConfig::from_toml_str(&s).unwrap();
         assert_eq!(cfg.strategy.bot_capital, Some(500.0));
     }
@@ -274,7 +295,7 @@ mod tests {
     #[test]
     fn rejects_invalid_bot_capital() {
         for raw in ["0.0", "-100.0", "nan", "inf", "-inf"] {
-            let s = format!("{EXAMPLE}\nbot_capital = {raw}\n");
+            let s = EXAMPLE.replace("# bot_capital = 1000.0", &format!("bot_capital = {raw}"));
             assert!(
                 matches!(BotConfig::from_toml_str(&s), Err(ConfigError::Strategy(_))),
                 "toml bot_capital = {raw}"
@@ -286,6 +307,42 @@ mod tests {
             assert!(
                 matches!(cfg.validate(), Err(ConfigError::Strategy(_))),
                 "validate bot_capital = {val}"
+            );
+        }
+    }
+
+    #[test]
+    fn brake_config_parsed_and_validated() {
+        let cfg = BotConfig::from_toml_str(EXAMPLE).unwrap();
+        assert!(cfg.strategy.brake_enabled);
+        assert_eq!(cfg.strategy.brake.cooldown_bars, 1);
+        assert_eq!(cfg.strategy.brake.stop_streak_count, 2);
+        assert_eq!(cfg.strategy.brake.stop_streak_window, 24);
+        assert_eq!(cfg.strategy.brake.stop_streak_lock, 12);
+        assert_eq!(cfg.strategy.brake.dd_window_bars, 72);
+        assert_eq!(cfg.strategy.brake.dd_min_trades, 3);
+        assert!((cfg.strategy.brake.dd_threshold - 0.05).abs() < 1e-12);
+        assert_eq!(cfg.strategy.brake.dd_lock_bars, 24);
+
+        let bad = EXAMPLE.replace("stop_streak_count = 2", "stop_streak_count = 0");
+        assert!(matches!(
+            BotConfig::from_toml_str(&bad),
+            Err(ConfigError::Strategy(_))
+        ));
+    }
+
+    #[test]
+    fn sell_tax_rate_validated_and_optional() {
+        let cfg = BotConfig::from_toml_str(EXAMPLE).unwrap();
+        assert!((cfg.risk.sell_tax_rate - 0.01).abs() < 1e-12);
+        let without_tax = EXAMPLE.replace("sell_tax_rate = 0.01", "");
+        let cfg = BotConfig::from_toml_str(&without_tax).unwrap();
+        assert_eq!(cfg.risk.sell_tax_rate, 0.0);
+        for bad in ["-0.01", "0.10", "nan"] {
+            let s = EXAMPLE.replace("sell_tax_rate = 0.01", &format!("sell_tax_rate = {bad}"));
+            assert!(
+                matches!(BotConfig::from_toml_str(&s), Err(ConfigError::Risk(_))),
+                "sell_tax_rate = {bad}"
             );
         }
     }

@@ -14,7 +14,7 @@ workspace/`bot-engine`/`bot-agent`/`bot-web-ui` WASM), ditambah pemeriksaan brow
 1280x800 dan 390x844 (terisolasi tanpa DB) dan tinjauan keamanan diff (`AMAN`). Rencana pengaman 2A/2B
 tetap merujuk tinjauan 30 Des 2026 terhadap `ruhyatnar/bybit-bot.py` (`23ee54c`).
 
-- **Langkah berikutnya:** bagian 2A di Fase 2, berurutan mulai dari 2A.1. Engine belum pernah berjalan di demo.
+- **Langkah berikutnya:** uji langsung di Bybit Demo oleh pemilik untuk menutup sisa kriteria live pada 2A.1 (`probe_demo_stop`), 2A.2 (matikan paksa saat pegang posisi), dan 2A.4 (kill switch <= 15 detik), sebelum masuk 2B. Kode dan tes offline/integrasi seluruh 2A (2A.1 sampai 2A.7) selesai dan lulus pada 31 Des 2026 (2A.3, 2A.5, 2A.6, 2A.7 tercentang `[x]`; 2A.1, 2A.2, 2A.4 tetap `[ ]` sampai bukti demo langsung selesai).
 - **Dua risiko yang baru terlihat dari kode adapter `nautilus-bybit` 0.71.0** (belum dicoba di Bybit): stop-loss
   spot belum tentu tergantung di bursa (2A.1), dan setelah restart di demo bot bisa mengira tidak punya posisi
   (2A.2).
@@ -198,12 +198,21 @@ Kerjakan berurutan. Semua butir masuk baris "Berisiko" di `AGENTS.md`: tes yang 
   - Lulus bila: tes untuk tiga keadaan (posisi dengan stop, posisi tanpa stop, stop terisi saat bot mati); lalu di
     demo proses dimatikan paksa saat memegang posisi, dan setelah start bot mengenali posisi itu, hanya ada satu
     stop aktif, kill switch bisa menjualnya, dan tidak ada pembelian kedua.
-- [ ] **2A.3 Isi EMA dari lilin historis saat start.**
+  - Status (31 Des 2026, kode & tes selesai, menunggu uji demo oleh pemilik): `crates/bot-core/src/position_state.rs`
+    (persistensi atomik `position_state.toml` + `reconcile_startup`), `crates/bot-engine/src/reconcile.rs`
+    (`BybitReconciler` untuk `Order` + `StopOrder` dan eksekutor rekonsiliasi offline dengan tes unit semua 6 cabang
+    `ReconcileAction`), wiring startup di `crates/bot-engine/src/main.rs` (demo/live saja), serta dukungan
+    `StartupPosition` dan pengaman *synthetic short* di `crates/bot-engine/src/strategy.rs` +
+    `crates/bot-engine/tests/phase2a_guards.rs` (termasuk tes trade lanjutan pasca-pulihan dan kill switch tanpa
+    buyback). Kotak 2A.2 tetap `[ ]` sampai uji matikan paksa di Bybit Demo dilakukan pemilik.
+- [x] **2A.3 Isi EMA dari lilin historis saat start.**
   - Mengapa: EMA 50 dimulai dari kosong, jadi setelah setiap restart tidak ada sinyal masuk maupun keluar selama
     sekitar 50 jam. Versi Python memuat `ema_slow * 4` lilin.
   - File: `crates/bot-engine/src/strategy.rs` (`request_bars`, `on_historical_bars`).
   - Lulus bila: pada bar live pertama setelah restart, EMA sama dengan engine yang tidak pernah berhenti (selisih
     di bawah 0,01%), dan bar historis tidak pernah menghasilkan order.
+  - Terbukti (31 Des 2026): `with_historical_warmup(true)` di `main.rs`, `warm_up_bar`/`is_seen_bar` di
+    `strategy.rs`, dan tes integrasi `crates/bot-engine/tests/warmup_and_kill_timer.rs`.
 - [ ] **2A.4 Kill switch bekerja dalam hitungan detik.**
   - Mengapa: `killed` di file state hanya dibaca di `on_bar`, jadi posisi bisa menunggu sampai 1 jam. Sebelum bar
     pertama file state belum ada, sehingga `/api/kill` membalas `409`. Penjualan yang gagal 3 kali juga baru
@@ -213,7 +222,11 @@ Kerjakan berurutan. Semua butir masuk baris "Berisiko" di `AGENTS.md`: tes yang 
   - Lulus bila: tes tanpa bar baru membuktikan posisi ditutup dan order dibatalkan tepat sekali; penjualan gagal
     dicoba lagi lewat timer sampai posisi nol; kill sebelum bar pertama diterima dan mencegah entry; di demo posisi
     tertutup paling lama 15 detik setelah tombol ditekan.
-- [ ] **2A.5 Batas rugi harian bertahan saat restart.**
+  - Status (31 Des 2026, kode & tes selesai, menunggu uji demo oleh pemilik): timer 5 detik `KILL_POLL_ALERT` dan
+    retry tutup posisi gagal di `strategy.rs`, kill sebelum bar pertama (`start_equity = 0.0, killed = true`) di
+    `bot-web/src/state_file.rs` + `bot-web-ui`, teruji di `crates/bot-engine/tests/warmup_and_kill_timer.rs` dan
+    `crates/bot-web/tests/integration.rs`. Kotak 2A.4 tetap `[ ]` sampai bukti <= 15 detik di Bybit Demo.
+- [x] **2A.5 Batas rugi harian bertahan saat restart.**
   - Mengapa: `RiskState` tidak menyimpan ekuitas awal hari, dan `RiskGuard::restore` memakai ekuitas saat itu.
     Setiap restart memberi jatah rugi 2% yang baru.
   - File: `crates/bot-core/src/risk.rs` (tambah hari UTC dan ekuitas awal hari), `crates/bot-engine/src/strategy.rs`,
@@ -221,7 +234,10 @@ Kerjakan berurutan. Semua butir masuk baris "Berisiko" di `AGENTS.md`: tes yang 
     memakai kolom yang tersimpan di DB, supaya restart tidak menggandakan baris.
   - Lulus bila: rugi 1,5%, restart di hari yang sama, lalu rugi 0,6% lagi menghasilkan penolakan; restart di hari
     UTC berikutnya memulai hitungan baru; file state lama tetap terbaca.
-- [ ] **2A.6 Hitung pajak jual.**
+  - Terbukti (31 Des 2026): `daily_utc_day`/`daily_start_equity` di `RiskState`, `restore_on_day`/`new_day_on` di
+    `RiskGuard`, validasi & persistensi lintas restart di `strategy.rs` dan `bot-web/src/state_file.rs`, pembanding
+    snapshot DB bersih di `bot-db/src/lib.rs`, serta tes unit/integrasi lintas semua crate.
+- [x] **2A.6 Hitung pajak jual.**
   - Mengapa: belum ada pajak di repo ini. Dokumen versi Python memakai 1% dari nilai jual dan bursa tidak
     memotongnya, jadi ukuran posisi, batas rugi, dan backtest di sini terlalu optimistis. Pada volume backtest
     2 tahun di Fase 1, pajaknya kira-kira 2.200 USDT, sekitar lima kali biaya bursa.
@@ -231,7 +247,24 @@ Kerjakan berurutan. Semua butir masuk baris "Berisiko" di `AGENTS.md`: tes yang 
   - Lulus bila: dengan ekuitas 10.000 USDT, stop 2%, dan pajak 1%, ukuran posisi turun dari sekitar 2.273 menjadi
     1.563 USDT; pajak 0% menghasilkan angka Fase 1 yang sama persis (`-1002.60 USDT`); laporan backtest 2 tahun
     ditulis ulang dengan pajak dan pembanding beli lalu simpan.
-- [ ] **2A.7 Rem entry.** Hanya menahan pembelian baru, tidak pernah menahan penjualan.
+  - Terbukti (31 Des 2026): `sell_tax_rate` (bawaan `0.01` di `bot.example.toml`, divalidasi `0.0..=0.05`) dan
+    `accrued_sell_tax` di `RiskState`/`RiskGuard`, `strategy.rs`, `backtest.rs` (NautilusTrader), `bot-web`, serta
+    `SELL_TAX = 0.01` (`--sell-tax`) di `research/train_example.py`. Ukuran posisi 10.000 USDT / stop 2% turun
+    dari `2272.73` ke `1562.50` USDT (`sell_tax_1pct_reduces_position_size_from_2273_to_1563`). Laporan backtest
+    2 tahun NautilusTrader pada `data/BTCUSDT_1h.csv` (17.519 bar, modal 10.000 USDT, biaya 0,1%/order):
+    - Pajak `0%`, tanpa rem (paritas Fase 1): akhir `8997.40 USDT`, Net PnL `-1002.60 USDT` (`-10.03%`), biaya
+      `447.65 USDT`, pajak `0.00 USDT`, beli lalu simpan `-48.89%`, 104 trade (win rate `19.2%`), 21 stop, max DD
+      `11.89%`, Sharpe `-1.09`, kill switch aktif.
+    - Pajak `0%`, dengan rem default: akhir `8984.81 USDT`, Net PnL `-1015.19 USDT` (`-10.15%`), biaya
+      `431.67 USDT`, pajak `0.00 USDT`, beli lalu simpan `-48.89%`, 100 trade (win rate `19.0%`), 21 stop, max DD
+      `12.01%`, Sharpe `-1.13`, 5 entry ditolak, kill switch aktif.
+    - Pajak `1%`, tanpa rem: akhir `8965.86 USDT`, Net PnL `-1034.14 USDT` (`-10.34%`), biaya `138.28 USDT`,
+      pajak jual `690.39 USDT`, beli lalu simpan `-49.40%`, 47 trade (win rate `14.9%`), 12 stop, max DD `10.93%`,
+      Sharpe `-2.04`, kill switch aktif.
+    - Pajak `1%`, dengan rem default (`config/bot.example.toml`): akhir `8988.69 USDT`, Net PnL `-1011.31 USDT`
+      (`-10.11%`), biaya `135.54 USDT`, pajak jual `676.71 USDT`, beli lalu simpan `-49.40%`, 46 trade (win rate
+      `15.2%`), 13 stop, max DD `10.71%`, Sharpe `-2.00`, 1 entry ditolak, kill switch aktif.
+- [x] **2A.7 Rem entry.** Hanya menahan pembelian baru, tidak pernah menahan penjualan.
   - Mengapa: batas harian dan total baru bekerja setelah rugi besar. Nilai yang disetujui untuk versi Python: jeda
     1 bar setelah keluar; 2 stop dalam 24 bar mengunci 12 bar; drawdown 5% dalam 72 bar (minimal 3 trade) mengunci
     24 bar.
@@ -266,6 +299,10 @@ Kerjakan berurutan. Semua butir masuk baris "Berisiko" di `AGENTS.md`: tes yang 
     dibutuhkan ikut disimpan agar kunci bertahan saat restart.
   - Lulus bila: tiap rem punya tes tepat di batas dan satu bar setelah kunci habis; alasan penolakan tercatat; sinyal
     keluar, stop, dan kill switch tetap jalan saat terkunci; backtest dengan dan tanpa rem dilaporkan.
+  - Terbukti (31 Des 2026): `crates/bot-core/src/brake.rs` (persistensi atomik `brake_state.toml` + tes batas dan
+    kedaluwarsa tiap rem), `[strategy.brake]` di `config/bot.example.toml`, wiring di `strategy.rs` dan
+    `crates/bot-engine/tests/phase2a_guards.rs`, serta hasil backtest 2 tahun NautilusTrader dengan/tanpa rem pada
+    butir 2A.6 di atas.
 
 ### 2B — Alat pantau sebelum hitungan 4 minggu dimulai
 

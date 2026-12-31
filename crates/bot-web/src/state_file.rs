@@ -51,9 +51,7 @@ pub enum KillError {
 impl KillError {
     pub fn safe_message(self) -> &'static str {
         match self {
-            Self::Missing => {
-                "File state risiko belum tersedia. Kill switch tidak dapat ditulis tanpa state awal dari bot-engine."
-            }
+            Self::Missing => "File state risiko belum tersedia.",
             Self::Unsafe => "File state risiko ditolak karena bukan file reguler yang aman.",
             Self::Corrupt => {
                 "Format file state risiko tidak valid. Periksa file state sebelum mengaktifkan kill switch dari web."
@@ -72,7 +70,7 @@ pub fn read_risk_state(path: &Path) -> RiskStateView {
         Err(KillError::Missing) => {
             return unavailable(
                 "missing",
-                "File state risiko belum tersedia. Jalankan bot-engine untuk membuat state awal.",
+                "File state risiko belum tersedia sebelum bar pertama. Kill switch tetap dapat diaktifkan.",
             );
         }
         Err(KillError::Unsafe) => {
@@ -113,8 +111,27 @@ pub fn read_risk_state(path: &Path) -> RiskStateView {
 /// Set `killed = true` secara atomik sambil mempertahankan seluruh field TOML yang sudah ada.
 /// Memegang kunci lintas proses (`flock`) bersama `bot-engine` agar penulisan paralel tidak saling menimpa.
 pub fn activate_kill_switch(path: &Path) -> Result<RiskState, KillError> {
-    // Periksa dulu sebelum mengambil kunci agar file yang belum ada tidak menciptakan file `.lock`.
-    let _ = read_regular_nofollow_bounded(path)?;
+    // Tolak target tidak aman (symlink, FIFO, direktori) sebelum membuat direktori atau file `.lock`.
+    match read_regular_nofollow_bounded(path) {
+        Ok(_) | Err(KillError::Missing) => {}
+        Err(e) => return Err(e),
+    }
+    if let Some(parent) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        match std::fs::symlink_metadata(parent) {
+            Ok(m) if m.file_type().is_dir() => {}
+            Ok(_) => return Err(KillError::Unsafe),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    tracing::warn!("gagal membuat direktori state risiko: {}", e.kind());
+                    KillError::Io
+                })?;
+            }
+            Err(e) => {
+                tracing::warn!("gagal memeriksa direktori state risiko: {}", e.kind());
+                return Err(KillError::Io);
+            }
+        }
+    }
     let _lock = lock_state_file_with_timeout(path, LOCK_TIMEOUT).map_err(|err| match err {
         LockError::Busy(_) => {
             tracing::warn!("kunci lintas proses state risiko sedang sibuk");
@@ -127,7 +144,25 @@ pub fn activate_kill_switch(path: &Path) -> Result<RiskState, KillError> {
     })?;
 
     // Baca ulang di dalam kunci untuk mencegah race baca-ubah-simpan dengan bot-engine.
-    let raw = read_regular_nofollow_bounded(path)?;
+    let raw = match read_regular_nofollow_bounded(path) {
+        Ok(raw) => raw,
+        Err(KillError::Missing) => {
+            // Sebelum bar pertama: state minimal yang dikenali bot-engine sebagai kill awal.
+            let fresh = RiskState {
+                start_equity: 0.0,
+                killed: true,
+                account_baseline: None,
+                bot_capital: None,
+                daily_utc_day: None,
+                daily_start_equity: None,
+                accrued_sell_tax: 0.0,
+            };
+            let raw = toml::to_string(&fresh).map_err(|_| KillError::Corrupt)?;
+            atomic_replace_regular_file(path, raw.as_bytes())?;
+            return Ok(fresh);
+        }
+        Err(e) => return Err(e),
+    };
     let mut table: toml::Table = toml::from_str(&raw).map_err(|_| KillError::Corrupt)?;
     let _validated = parse_and_validate_state(&raw)?;
 
@@ -206,6 +241,21 @@ fn parse_and_validate_state(raw: &str) -> Result<RiskState, KillError> {
     {
         return Err(KillError::Corrupt);
     }
+    // `start_equity = 0.0` hanya sah untuk kill sebelum bar pertama.
+    if state.start_equity == 0.0 && !state.killed {
+        return Err(KillError::Corrupt);
+    }
+    if state.daily_utc_day.is_some() != state.daily_start_equity.is_some() {
+        return Err(KillError::Corrupt);
+    }
+    if let Some(day_eq) = state.daily_start_equity
+        && (!day_eq.is_finite() || day_eq <= 0.0)
+    {
+        return Err(KillError::Corrupt);
+    }
+    if !state.accrued_sell_tax.is_finite() || state.accrued_sell_tax < 0.0 {
+        return Err(KillError::Corrupt);
+    }
     Ok(state)
 }
 
@@ -265,7 +315,10 @@ fn atomic_replace_regular_file(path: &Path, content: &[u8]) -> Result<(), KillEr
         drop(file);
 
         // Periksa ulang tepat sebelum rename agar symlink yang baru dipasang tetap ditolak.
-        ensure_regular_non_symlink(path)?;
+        match ensure_regular_non_symlink(path) {
+            Ok(()) | Err(KillError::Missing) => {}
+            Err(e) => return Err(e),
+        }
         std::fs::rename(&tmp_path, path).map_err(|e| {
             tracing::warn!("gagal rename file sementara state risiko: {}", e.kind());
             KillError::Io

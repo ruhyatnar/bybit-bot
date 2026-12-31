@@ -17,7 +17,9 @@ import optuna
 import polars as pl
 from sklearn.metrics import roc_auc_score
 
-FEE = 0.001           # Bybit spot non-VIP, per order (2 * FEE round-trip)
+FEE = 0.001           # Bybit spot non-VIP, per order (2 * FEE + SELL_TAX round-trip)
+SELL_TAX = 0.01       # PPh 22 pajak jual kripto 1% (bursa luar negeri), saat jual
+MAX_SELL_TAX = 0.05
 HORIZON = 4           # prediksi arah 4 lilin ke depan
 EMBARGO = HORIZON     # jeda minimal >= HORIZON agar label latih tidak bocor ke uji
 HOLDOUT_FRACTION = 0.2
@@ -61,8 +63,25 @@ def synthetic(n: int = 5000, seed: int = 7) -> pl.DataFrame:
                          "low": low, "close": close, "volume": rng.uniform(1, 10, n)})
 
 
-def features(df: pl.DataFrame, feature_cols: list[str] | None = None) -> pl.DataFrame:
+def validate_sell_tax(sell_tax: float) -> float:
+    if isinstance(sell_tax, bool) or not isinstance(sell_tax, (int, float, np.integer, np.floating)):
+        raise ValueError(f"sell_tax harus berupa angka real, dapat {sell_tax!r}")
+    val = float(sell_tax)
+    if not math.isfinite(val) or val < 0.0 or val > MAX_SELL_TAX:
+        raise ValueError(f"sell_tax harus finite di [0.0, {MAX_SELL_TAX}], dapat {sell_tax!r}")
+    return val
+
+
+def features(
+    df: pl.DataFrame,
+    feature_cols: list[str] | None = None,
+    *,
+    fee: float = FEE,
+    sell_tax: float = SELL_TAX,
+) -> pl.DataFrame:
     """Bangun fitur kausal (data <= t saja), forward return, dan label."""
+    sell_tax = validate_sell_tax(sell_tax)
+    round_trip_cost = 2.0 * fee + sell_tax
     c = pl.col("close")
     o = pl.col("open")
     h = pl.col("high")
@@ -104,7 +123,7 @@ def features(df: pl.DataFrame, feature_cols: list[str] | None = None) -> pl.Data
             pl.when(vol_24 > 1e-12).then(ret_4 / (vol_24 * 2.0)).otherwise(0.0).alias("ret_4_z"),
             (c.shift(-HORIZON) / c - 1).alias("fwd_ret"),
         )
-        .with_columns((pl.col("fwd_ret") > 2 * FEE).cast(pl.Int8).alias("label"))
+        .with_columns((pl.col("fwd_ret") > round_trip_cost).cast(pl.Int8).alias("label"))
         .drop_nulls(subset=[*cols, "fwd_ret", "label"])
     )
 
@@ -123,11 +142,14 @@ def holdout_features(
     raw: pl.DataFrame,
     split_idx: int,
     feature_cols: list[str] | None = None,
+    *,
+    fee: float = FEE,
+    sell_tax: float = SELL_TAX,
 ) -> pl.DataFrame:
     """Bangun fitur kausal untuk segmen holdout (>= split_idx) memakai riwayat masa lalu sebagai warmup."""
     return (
         raw.with_row_index("_row")
-        .pipe(features, feature_cols=feature_cols)
+        .pipe(features, feature_cols=feature_cols, fee=fee, sell_tax=sell_tax)
         .filter(pl.col("_row") >= split_idx)
         .drop("_row")
     )
@@ -143,9 +165,10 @@ def parse_threshold(value: str) -> float | str:
     return thr
 
 
-def breakeven_probability(fwd_ret: np.ndarray, fee: float = FEE) -> float:
-    """Probabilitas menang impas pasca-biaya 2 * fee dari distribusi return net latih."""
-    net = np.asarray(fwd_ret, dtype=np.float64) - 2.0 * fee
+def breakeven_probability(fwd_ret: np.ndarray, fee: float = FEE, sell_tax: float = SELL_TAX) -> float:
+    """Probabilitas menang impas pasca-biaya (2 * fee + sell_tax) dari distribusi return net latih."""
+    sell_tax = validate_sell_tax(sell_tax)
+    net = np.asarray(fwd_ret, dtype=np.float64) - (2.0 * fee + sell_tax)
     wins = net[net > 0.0]
     losses = -net[net <= 0.0]
     if wins.size == 0 or losses.size == 0:
@@ -164,6 +187,7 @@ def select_threshold_from_oof(
     close: np.ndarray,
     *,
     fee: float = FEE,
+    sell_tax: float = SELL_TAX,
     horizon: int = HORIZON,
     min_prob: float | None = None,
     min_trades: int | None = None,
@@ -171,7 +195,8 @@ def select_threshold_from_oof(
     max_prob: float = 0.85,
 ) -> dict:
     """Pilih threshold di atas break-even dari skor OOF internal; abstain (1.0) bila tak ada edge pasca-biaya."""
-    p_be = breakeven_probability(fwd_ret, fee=fee) if min_prob is None else float(min_prob)
+    sell_tax = validate_sell_tax(sell_tax)
+    p_be = breakeven_probability(fwd_ret, fee=fee, sell_tax=sell_tax) if min_prob is None else float(min_prob)
     start = min(max_prob, math.ceil(p_be * 100.0) / 100.0)
     grid = np.round(np.arange(start, max_prob + step * 0.5, step), 2)
     req_trades = max(10, int(0.01 * len(probs))) if min_trades is None else int(min_trades)
@@ -181,7 +206,15 @@ def select_threshold_from_oof(
     best_cand_pnl: float | None = None
     best_cand_trades = 0
     for thr in grid[::-1]:
-        m = evaluate_fold(probs, fwd_ret, close, threshold=float(thr), fee=fee, horizon=horizon)
+        m = evaluate_fold(
+            probs,
+            fwd_ret,
+            close,
+            threshold=float(thr),
+            fee=fee,
+            sell_tax=sell_tax,
+            horizon=horizon,
+        )
         if m["trades"] < req_trades:
             continue
         if best_cand_pnl is None or m["pnl_sum"] > best_cand_pnl:
@@ -232,12 +265,14 @@ def calibrate_threshold(
     embargo: int = EMBARGO,
     horizon: int = HORIZON,
     fee: float = FEE,
+    sell_tax: float = SELL_TAX,
     seed: int = DEFAULT_SEED,
     n_jobs: int = 1,
     inner_folds: int = INTERNAL_FOLDS,
     min_trades: int | None = None,
 ) -> dict:
     """Kalibrasi threshold hanya dari skor OOF kronologis ber-embargo di dalam segmen train."""
+    sell_tax = validate_sell_tax(sell_tax)
     m = len(x_train)
     first = m // 2
     step = (m - first) // inner_folds
@@ -272,7 +307,7 @@ def calibrate_threshold(
         return {
             "threshold": 1.0,
             "abstained": True,
-            "p_be": breakeven_probability(fwd_train, fee=fee),
+            "p_be": breakeven_probability(fwd_train, fee=fee, sell_tax=sell_tax),
             "grid_start": 0.5,
             "min_trades": 0 if min_trades is None else int(min_trades),
             "inner_samples": 0,
@@ -287,8 +322,9 @@ def calibrate_threshold(
         np.concatenate(oof_fwd),
         np.concatenate(oof_close),
         fee=fee,
+        sell_tax=sell_tax,
         horizon=horizon,
-        min_prob=breakeven_probability(fwd_train, fee=fee),
+        min_prob=breakeven_probability(fwd_train, fee=fee, sell_tax=sell_tax),
         min_trades=min_trades,
     )
 
@@ -348,9 +384,11 @@ def evaluate_fold(
     *,
     threshold: float = THRESHOLD,
     fee: float = FEE,
+    sell_tax: float = SELL_TAX,
     horizon: int = HORIZON,
 ) -> dict:
-    """Evaluasi posisi long non-overlapping (tahan horizon lilin) pasca-biaya 2 * fee round-trip."""
+    """Evaluasi posisi long non-overlapping (tahan horizon lilin) pasca-biaya (2 * fee + sell_tax)."""
+    sell_tax = validate_sell_tax(sell_tax)
     if not (len(probs) == len(fwd_ret) == len(close)):
         raise ValueError("panjang probs, fwd_ret, dan close harus sama")
     if len(probs) == 0:
@@ -358,7 +396,7 @@ def evaluate_fold(
     if horizon < 1:
         raise ValueError(f"horizon harus >= 1, dapat {horizon}")
 
-    round_trip_fee = 2.0 * fee
+    round_trip_cost = 2.0 * fee + sell_tax
     trade_returns: list[float] = []
     equity_curve = [1.0]
     eq = 1.0
@@ -366,7 +404,7 @@ def evaluate_fold(
     n = len(probs)
     while i < n:
         if probs[i] > threshold:
-            r_net = float(fwd_ret[i] - round_trip_fee)
+            r_net = float(fwd_ret[i] - round_trip_cost)
             trade_returns.append(r_net)
             eq = max(0.0, eq * (1.0 + r_net))
             equity_curve.append(eq)
@@ -389,7 +427,7 @@ def evaluate_fold(
         net_return = 0.0
         mdd = 0.0
 
-    bh_net_return = float(close[-1] / close[0] - 1.0 - round_trip_fee) if len(close) > 1 else -round_trip_fee
+    bh_net_return = float(close[-1] / close[0] - 1.0 - round_trip_cost) if len(close) > 1 else -round_trip_cost
     bh_mdd = max_drawdown(close / close[0])
     return {
         "trades": trades,
@@ -459,11 +497,13 @@ def walk_forward(
     embargo: int = EMBARGO,
     horizon: int = HORIZON,
     fee: float = FEE,
+    sell_tax: float = SELL_TAX,
     threshold: float | str = THRESHOLD,
     seed: int = DEFAULT_SEED,
     n_jobs: int = 1,
     inner_folds: int = INTERNAL_FOLDS,
 ) -> list[dict]:
+    sell_tax = validate_sell_tax(sell_tax)
     if folds < 1:
         raise ValueError(f"folds harus >= 1, dapat {folds}")
     if embargo < horizon:
@@ -504,6 +544,7 @@ def walk_forward(
                 embargo=embargo,
                 horizon=horizon,
                 fee=fee,
+                sell_tax=sell_tax,
                 seed=seed,
                 n_jobs=n_jobs,
                 inner_folds=inner_folds,
@@ -524,6 +565,7 @@ def walk_forward(
             close_all[test_start:test_end],
             threshold=fold_thr,
             fee=fee,
+            sell_tax=sell_tax,
             horizon=horizon,
         )
         results.append({
@@ -595,11 +637,13 @@ def tune_hyperparameters(
     embargo: int = EMBARGO,
     horizon: int = HORIZON,
     fee: float = FEE,
+    sell_tax: float = SELL_TAX,
     threshold: float | str = THRESHOLD,
     n_jobs: int = 1,
 ) -> dict:
     """Tuning Optuna deterministik pada segmen in-sample saja (memaksimalkan rata-rata AUC walk-forward)."""
     n_trials = validate_n_trials(n_trials)
+    sell_tax = validate_sell_tax(sell_tax)
     # AUC tidak bergantung pada threshold; pakai threshold tetap saat tuning agar tidak menambah refit internal.
     opt_threshold = THRESHOLD if threshold == "auto" else float(threshold)
 
@@ -623,6 +667,7 @@ def tune_hyperparameters(
             embargo=embargo,
             horizon=horizon,
             fee=fee,
+            sell_tax=sell_tax,
             threshold=opt_threshold,
             seed=seed,
             n_jobs=n_jobs,
@@ -702,11 +747,14 @@ def _print_fold(r: dict) -> None:
     )
 
 
-def _print_summary(s: dict) -> None:
+def _print_summary(s: dict, *, fee: float = FEE, sell_tax: float = SELL_TAX) -> None:
+    sell_tax = validate_sell_tax(sell_tax)
+    round_trip_cost = 2.0 * fee + sell_tax
     wr = _fmt_opt(s["overall_win_rate"] * 100, ".1f")
     wr_suffix = "%" if not math.isnan(s["overall_win_rate"]) else ""
     print(
-        f"RINGKASAN ({s['folds']} fold, pasca-biaya {2 * FEE:.3%} round-trip): "
+        f"RINGKASAN ({s['folds']} fold, pasca-biaya {round_trip_cost:.3%} round-trip, "
+        f"fee={fee:.4f}/order, pajak jual={sell_tax:.2%}): "
         f"mean AUC {_fmt_opt(s['mean_auc'], '.4f')}, total trades {s['total_trades']} "
         f"(avg {s['mean_trades']:.1f}/fold), WR {wr}{wr_suffix}, "
         f"PnL sum total {s['total_pnl_sum']:+.4f} (avg {s['mean_pnl_sum']:+.4f}/fold), "
@@ -715,7 +763,7 @@ def _print_summary(s: dict) -> None:
     )
     print(
         f"PEMBANDING: "
-        f"B&H (pasca-biaya {2 * FEE:.3%}) majemuk {s['bh_compounded_net_return']:+.4%} "
+        f"B&H (pasca-biaya {round_trip_cost:.3%}) majemuk {s['bh_compounded_net_return']:+.4%} "
         f"(avg {s['bh_mean_net_return']:+.4%}/fold, DD avg {s['bh_mean_max_drawdown']:.2%} / "
         f"terburuk {s['bh_worst_max_drawdown']:.2%}) | "
         f"no-trade {s['no_trade_return']:+.4%} (DD {s['no_trade_max_drawdown']:.2%})"
@@ -731,21 +779,29 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--folds", type=int, default=DEFAULT_FOLDS)
     ap.add_argument("--threshold", default=DEFAULT_THRESHOLD_MODE, help="'auto' atau float di (0, 1]")
     ap.add_argument("--feature-set", choices=tuple(FEATURE_SETS.keys()), default="v2")
+    ap.add_argument(
+        "--sell-tax",
+        type=float,
+        default=SELL_TAX,
+        help=f"pajak jual kripto (PPh 22) finite di [0.0, {MAX_SELL_TAX}], default {SELL_TAX}",
+    )
     ap.add_argument("--eval-holdout", action="store_true")
     a = ap.parse_args(argv)
 
     n_trials = validate_n_trials(a.n_trials)
     thr_spec = parse_threshold(a.threshold)
+    sell_tax = validate_sell_tax(a.sell_tax)
     feature_cols = FEATURE_SETS[a.feature_set]
     t0 = time.perf_counter()
 
     raw = pl.read_csv(a.csv) if a.csv else synthetic()
     raw_in, split_idx = split_raw_holdout(raw, HOLDOUT_FRACTION)
-    df_in = features(raw_in, feature_cols=feature_cols)
+    df_in = features(raw_in, feature_cols=feature_cols, fee=FEE, sell_tax=sell_tax)
 
     print(
         f"data: {raw.height} bar | in-sample 80%: {raw_in.height} bar ({df_in.height} sampel berfitur) | "
-        f"holdout 20%: {raw.height - split_idx} bar | fee={FEE:.4f}/order | horizon={HORIZON} | "
+        f"holdout 20%: {raw.height - split_idx} bar | fee={FEE:.4f}/order | sell_tax={sell_tax:.4f} | "
+        f"round_trip={2 * FEE + sell_tax:.4f} | horizon={HORIZON} | "
         f"embargo={EMBARGO} | fitur={a.feature_set} ({len(feature_cols)}) | threshold={thr_spec}"
     )
     tuning = tune_hyperparameters(
@@ -757,6 +813,7 @@ def main(argv: list[str] | None = None) -> None:
         embargo=EMBARGO,
         horizon=HORIZON,
         fee=FEE,
+        sell_tax=sell_tax,
         threshold=thr_spec,
     )
     best_params = tuning["best_params"]
@@ -771,13 +828,14 @@ def main(argv: list[str] | None = None) -> None:
         embargo=EMBARGO,
         horizon=HORIZON,
         fee=FEE,
+        sell_tax=sell_tax,
         threshold=thr_spec,
         seed=a.seed,
     )
     for r in res:
         _print_fold(r)
     summary = summarize_results(res)
-    _print_summary(summary)
+    _print_summary(summary, fee=FEE, sell_tax=sell_tax)
 
     final_model = fit_model(df_in, best_params, feature_cols=feature_cols, seed=a.seed)
     final_thr_info = None
@@ -791,6 +849,7 @@ def main(argv: list[str] | None = None) -> None:
             embargo=EMBARGO,
             horizon=HORIZON,
             fee=FEE,
+            sell_tax=sell_tax,
             seed=a.seed,
         )
         final_threshold = float(final_thr_info["threshold"])
@@ -817,6 +876,7 @@ def main(argv: list[str] | None = None) -> None:
         "folds": int(a.folds),
         "seed": int(a.seed),
         "fee": float(FEE),
+        "sell_tax": float(sell_tax),
         "horizon": int(HORIZON),
         "embargo": int(EMBARGO),
         "mean_auc": None if not math.isfinite(summary["mean_auc"]) else float(summary["mean_auc"]),
@@ -843,7 +903,7 @@ def main(argv: list[str] | None = None) -> None:
                 hold_thr_txt += " (abstain)"
             elif cv_all_abstained:
                 hold_thr_txt += " (CV abstain)"
-        df_hold = holdout_features(raw, split_idx, feature_cols=feature_cols)
+        df_hold = holdout_features(raw, split_idx, feature_cols=feature_cols, fee=FEE, sell_tax=sell_tax)
         probs = final_model.predict_proba(df_hold.select(feature_cols).to_numpy())[:, 1]
         y_hold = df_hold["label"].to_numpy()
         auc_hold = float(roc_auc_score(y_hold, probs)) if len(set(y_hold)) > 1 else float("nan")
@@ -853,6 +913,7 @@ def main(argv: list[str] | None = None) -> None:
             df_hold["close"].to_numpy(),
             threshold=hold_thr,
             fee=FEE,
+            sell_tax=sell_tax,
             horizon=HORIZON,
         )
         wr = _fmt_opt(mh["win_rate"] * 100, ".1f")

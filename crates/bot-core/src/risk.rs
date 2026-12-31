@@ -36,8 +36,12 @@ use crate::config::RiskConfig;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Bagian `RiskGuard` yang harus bertahan saat restart, supaya batas drawdown total dan
-/// kill switch tidak bisa direset dengan me-restart bot.
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
+}
+
+/// Bagian `RiskGuard` yang harus bertahan saat restart, supaya batas drawdown total,
+/// batas rugi harian, pajak jual terutang, dan kill switch tidak ter-reset saat restart.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct RiskState {
     pub start_equity: f64,
@@ -50,6 +54,16 @@ pub struct RiskState {
     /// `bot_capital` tidak diam-diam mereset batas risiko.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bot_capital: Option<f64>,
+    /// Hari UTC (`epoch_secs / 86_400`) untuk `daily_start_equity` agar batas rugi harian
+    /// bertahan saat restart di hari yang sama (2A.5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_utc_day: Option<u64>,
+    /// Ekuitas awal hari UTC tersebut (USDT).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_start_equity: Option<f64>,
+    /// Pajak jual terutang yang sudah terkumpul (USDT, tidak dipotong bursa) (2A.6).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub accrued_sell_tax: f64,
 }
 
 fn ensure_regular_or_missing(path: &Path) -> Result<(), String> {
@@ -274,6 +288,8 @@ pub struct RiskGuard {
     cfg: RiskConfig,
     start_equity: f64,
     day_start_equity: f64,
+    daily_utc_day: Option<u64>,
+    accrued_sell_tax: f64,
     open_positions: u32,
     killed: bool,
 }
@@ -284,16 +300,47 @@ impl RiskGuard {
             cfg,
             start_equity: equity,
             day_start_equity: equity,
+            daily_utc_day: None,
+            accrued_sell_tax: 0.0,
             open_positions: 0,
             killed: false,
         }
     }
 
-    /// Lanjutkan dari state tersimpan. Modal awal tetap yang lama; awal hari = ekuitas sekarang.
+    /// Lanjutkan dari state tersimpan tanpa informasi hari UTC (kompatibel tes/state lama).
     pub fn restore(cfg: RiskConfig, state: RiskState, equity: f64) -> Self {
         let mut g = Self::new(cfg, state.start_equity);
         g.day_start_equity = equity;
         g.killed = state.killed;
+        if state.accrued_sell_tax.is_finite() && state.accrued_sell_tax >= 0.0 {
+            g.accrued_sell_tax = state.accrued_sell_tax;
+        } else {
+            g.killed = true;
+        }
+        g
+    }
+
+    /// Lanjutkan dari state tersimpan pada hari UTC tertentu (2A.5):
+    /// bila hari UTC sama dan `daily_start_equity` valid, batas rugi harian dilanjutkan;
+    /// bila hari baru atau file state lama tanpa field harian, dimulai dari `equity` sekarang.
+    pub fn restore_on_day(cfg: RiskConfig, state: RiskState, equity: f64, utc_day: u64) -> Self {
+        let mut g = Self::restore(cfg, state, equity);
+        g.daily_utc_day = Some(utc_day);
+        if state.daily_utc_day.is_some() != state.daily_start_equity.is_some() {
+            g.killed = true;
+            return g;
+        }
+        if let Some(day_eq) = state.daily_start_equity
+            && !(day_eq.is_finite() && day_eq > 0.0)
+        {
+            g.killed = true;
+            return g;
+        }
+        if state.daily_utc_day == Some(utc_day)
+            && let Some(day_eq) = state.daily_start_equity
+        {
+            g.day_start_equity = day_eq;
+        }
         g
     }
 
@@ -303,12 +350,45 @@ impl RiskGuard {
             killed: self.killed,
             account_baseline: None,
             bot_capital: None,
+            daily_utc_day: self.daily_utc_day,
+            daily_start_equity: self.daily_utc_day.map(|_| self.day_start_equity),
+            accrued_sell_tax: self.accrued_sell_tax,
         }
     }
 
     /// Panggil saat pergantian hari (UTC) dengan ekuitas saat itu.
     pub fn new_day(&mut self, equity: f64) {
         self.day_start_equity = equity;
+    }
+
+    /// Panggil saat inisialisasi atau pergantian hari UTC tertentu agar tersimpan di `RiskState`.
+    pub fn new_day_on(&mut self, utc_day: u64, equity: f64) {
+        self.daily_utc_day = Some(utc_day);
+        self.day_start_equity = equity;
+    }
+
+    /// Catat pajak jual atas nilai penjualan bruto (`qty * exit_price`), tidak dipotong bursa.
+    pub fn record_sell_tax(&mut self, sell_notional: f64) -> f64 {
+        if self.cfg.sell_tax_rate > 0.0 && sell_notional.is_finite() && sell_notional > 0.0 {
+            let tax = sell_notional * self.cfg.sell_tax_rate;
+            self.accrued_sell_tax += tax;
+            tax
+        } else {
+            0.0
+        }
+    }
+
+    pub fn accrued_sell_tax(&self) -> f64 {
+        self.accrued_sell_tax
+    }
+
+    /// Ekuitas efektif setelah dikurangi pajak jual terutang yang belum dipotong bursa.
+    pub fn net_equity(&self, gross_equity: f64) -> f64 {
+        if gross_equity.is_finite() && self.accrued_sell_tax.is_finite() {
+            (gross_equity - self.accrued_sell_tax).max(0.0)
+        } else {
+            f64::NAN
+        }
     }
 
     pub fn is_killed(&self) -> bool {
@@ -334,9 +414,10 @@ impl RiskGuard {
         }
     }
 
-    /// Ukuran posisi supaya rugi sampai stop = risk_per_trade x ekuitas (sudah termasuk biaya dua sisi).
+    /// Ukuran posisi supaya rugi sampai stop = risk_per_trade x ekuitas
+    /// (sudah termasuk biaya dua sisi dan pajak jual).
     pub fn position_size(&self, equity: f64, entry: f64, stop: f64) -> f64 {
-        let per_unit = (entry - stop) + entry * self.cfg.fee_rate * 2.0;
+        let per_unit = (entry - stop) + entry * (self.cfg.fee_rate * 2.0 + self.cfg.sell_tax_rate);
         if entry <= 0.0 || stop <= 0.0 || stop >= entry {
             return 0.0;
         }
@@ -386,7 +467,68 @@ mod tests {
             max_total_drawdown: 0.10,
             max_open_positions: 1,
             fee_rate: 0.001,
+            sell_tax_rate: 0.0,
         }
+    }
+
+    #[test]
+    fn sell_tax_1pct_reduces_position_size_from_2273_to_1563() {
+        let mut c = cfg();
+        let entry = 50_000.0;
+        let stop = entry * 0.98;
+        let no_tax = RiskGuard::new(c, 10_000.0).position_size(10_000.0, entry, stop) * entry;
+        c.sell_tax_rate = 0.01;
+        let with_tax = RiskGuard::new(c, 10_000.0).position_size(10_000.0, entry, stop) * entry;
+        assert!(
+            (no_tax - 2272.727).abs() < 1.0,
+            "tanpa pajak ~2273 USDT, dapat {no_tax:.2}"
+        );
+        assert!(
+            (with_tax - 1562.50).abs() < 1.0,
+            "pajak 1% ~1563 USDT, dapat {with_tax:.2}"
+        );
+    }
+
+    #[test]
+    fn daily_loss_survives_restart_same_day_and_resets_next_day() {
+        let mut g = RiskGuard::new(cfg(), 10_000.0);
+        g.new_day_on(20_000, 10_000.0);
+        // Rugi 1,5% hari itu -> masih boleh entry.
+        assert!(matches!(
+            g.check_entry(9_850.0, 100.0, 98.0, 0, 60),
+            Decision::Allow { .. }
+        ));
+        let saved = g.state();
+        assert_eq!(saved.daily_utc_day, Some(20_000));
+        assert_eq!(saved.daily_start_equity, Some(10_000.0));
+
+        // Restart di hari UTC yang sama, lalu rugi tambahan 0,6% (total 2,1% dari 10.000) -> ditolak!
+        let mut same_day = RiskGuard::restore_on_day(cfg(), saved, 9_850.0, 20_000);
+        assert_eq!(
+            same_day.check_entry(9_790.0, 100.0, 98.0, 0, 60),
+            Decision::Reject("batas rugi harian tercapai")
+        );
+
+        // Restart di hari UTC berikutnya -> jatah harian dimulai baru dari ekuitas saat itu.
+        let mut next_day = RiskGuard::restore_on_day(cfg(), saved, 9_790.0, 20_001);
+        assert!(matches!(
+            next_day.check_entry(9_790.0, 100.0, 98.0, 0, 60),
+            Decision::Allow { .. }
+        ));
+    }
+
+    #[test]
+    fn accrued_sell_tax_reduces_net_equity_and_persists() {
+        let mut c = cfg();
+        c.sell_tax_rate = 0.01;
+        let mut g = RiskGuard::new(c, 10_000.0);
+        let tax = g.record_sell_tax(5_000.0);
+        assert!((tax - 50.0).abs() < 1e-12);
+        assert!((g.accrued_sell_tax() - 50.0).abs() < 1e-12);
+        assert!((g.net_equity(10_000.0) - 9_950.0).abs() < 1e-12);
+        let restored = RiskGuard::restore_on_day(c, g.state(), 9_950.0, 20_000);
+        assert!((restored.accrued_sell_tax() - 50.0).abs() < 1e-12);
+        assert!((restored.net_equity(10_000.0) - 9_950.0).abs() < 1e-12);
     }
 
     #[test]
@@ -515,6 +657,9 @@ mod tests {
                 killed: false,
                 account_baseline: None,
                 bot_capital: None,
+                daily_utc_day: None,
+                daily_start_equity: None,
+                accrued_sell_tax: 0.0,
             }
         );
         // restart di 950: rugi 10% tetap dihitung dari 1000, bukan dari 950
@@ -535,10 +680,13 @@ mod tests {
             killed: true,
             account_baseline: Some(50_000.0),
             bot_capital: Some(1_000.0),
+            daily_utc_day: Some(20_000),
+            daily_start_equity: Some(1200.0),
+            accrued_sell_tax: 15.25,
         };
         s.save(&path).unwrap();
         assert_eq!(RiskState::load(&path).unwrap(), Some(s));
-        // Format TOML lama tanpa account_baseline/bot_capital tetap terbaca sebagai None.
+        // Format TOML lama tanpa account_baseline/bot_capital/daily/tax tetap terbaca.
         std::fs::write(&path, "start_equity = 1000.0\nkilled = false\n").unwrap();
         assert_eq!(
             RiskState::load(&path).unwrap(),
@@ -547,6 +695,9 @@ mod tests {
                 killed: false,
                 account_baseline: None,
                 bot_capital: None,
+                daily_utc_day: None,
+                daily_start_equity: None,
+                accrued_sell_tax: 0.0,
             })
         );
         std::fs::write(&path, "start_equity = \"rusak\"").unwrap();
@@ -579,6 +730,9 @@ mod tests {
             killed: false,
             account_baseline: None,
             bot_capital: None,
+            daily_utc_day: None,
+            daily_start_equity: None,
+            accrued_sell_tax: 0.0,
         };
 
         // Sentinel di path.with_extension("tmp") tidak boleh disentuh atau diikuti.
@@ -662,6 +816,9 @@ mod tests {
                 killed: false,
                 account_baseline: None,
                 bot_capital: None,
+                daily_utc_day: None,
+                daily_start_equity: None,
+                accrued_sell_tax: 0.0,
             }
             .save(&target)
             .unwrap();

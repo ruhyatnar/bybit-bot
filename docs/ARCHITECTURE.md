@@ -42,12 +42,13 @@ sebagai pembanding cepat di lab riset).
 
 | Aturan | Nilai | Perilaku |
 | --- | --- | --- |
-| Risiko per trade | 0,5% | Ukuran posisi dari jarak ke stop, termasuk biaya dua sisi |
-| Rugi harian | 2% | Tidak membuka posisi baru sampai hari berikutnya (UTC) |
-| Rugi total | 10% | Kill switch: tutup posisi, berhenti, kirim notifikasi |
+| Risiko per trade | 0,5% | Ukuran posisi dari jarak ke stop, termasuk biaya dua sisi dan pajak jual |
+| Rugi harian | 2% | Tidak membuka posisi baru sampai hari berikutnya (UTC); batas bertahan saat restart lewat `state_path` |
+| Rugi total | 10% | Kill switch (atas ekuitas bersih setelah pajak terutang): tutup posisi, berhenti, kirim notifikasi |
 | Posisi terbuka | 1 | Sinyal baru diabaikan |
 | Data basi | > 2 interval | Tidak trading |
 | Biaya | 0,1% per order | Bybit spot non-VIP |
+| Pajak jual (`sell_tax_rate`) | 1% (`0.01`) | PPh 22 penjualan kripto di bursa luar negeri (dapat diatur `0.0..=0.05`); tidak dipotong Bybit, dicatat di `accrued_sell_tax` pada `state_path` |
 
 ## Konfigurasi strategi (`[strategy]`)
 
@@ -61,8 +62,11 @@ bawaan, dan nilai tak masuk akal ditolak saat konfigurasi dimuat.
 | `max_data_age_intervals` | 2 | Bar lebih tua dari ini (x interval) tidak boleh dipakai masuk; minimal 1 |
 | `initial_balance` | 10000.0 | Modal awal backtest (USDT); harus > 0 |
 | `data_path` | `data/BTCUSDT_1h.csv` | CSV dari `research/fetch_klines.py` (kolom `ts,open,high,low,close,volume`, ts dalam ms) |
-| `state_path` | `state/risk_state.toml` | Modal awal dan status kill switch RiskGuard (demo/live), bertahan saat restart. Ditulis atomik (file sementara unik mode `0600`, cek ulang non-symlink, `sync_all`, rename, fsync direktori induk) dengan batas ukuran `1 MiB` dan penolakan symlink/FIFO (`O_NOFOLLOW \| O_NONBLOCK`). Akses tulis bersama `bot-web` diserialkan dengan kunci lintas proses `lock_state_file_with_timeout` pada `.{nama}.lock` (timeout bawaan 5 dtk, polling 25 ms, `try_lock`, `LockError::Busy`). File rusak atau tidak bisa ditulis = trading berhenti. Hapus hanya untuk sengaja mereset batas risiko. |
+| `state_path` | `state/risk_state.toml` | Modal awal, batas rugi harian (`daily_utc_day`, `daily_start_equity`), pajak jual terutang (`accrued_sell_tax`), dan status kill switch RiskGuard (demo/live), bertahan saat restart. Ditulis atomik (file sementara unik mode `0600`, cek ulang non-symlink, `sync_all`, rename, fsync direktori induk) dengan batas ukuran `1 MiB` dan penolakan symlink/FIFO (`O_NOFOLLOW \| O_NONBLOCK`). Akses tulis bersama `bot-web` diserialkan dengan kunci lintas proses `lock_state_file_with_timeout` pada `.{nama}.lock` (timeout bawaan 5 dtk, polling 25 ms, `try_lock`, `LockError::Busy`). File pendamping di direktori yang sama: `position_state.toml` (posisi terbuka & ID order stop untuk rekonsiliasi startup 2A.2) dan `brake_state.toml` (riwayat rem entry 2A.7). File rusak atau tidak bisa ditulis = trading berhenti. Hapus hanya untuk sengaja mereset batas risiko. |
 | `bot_capital` | *(kosong)* | Opsional (demo/live); modal bot dalam USDT agar dana pribadi di akun yang sama tidak membesar-besarkan batas risiko (`> 0` dan berhingga). Jika diisi, ekuitas yang masuk ke `RiskGuard` dibatasi ke `min(ekuitas_akun, bot_capital + (ekuitas_akun - ekuitas_bar_pertama))` (minimal 0), dan semua entry ditolak jika ekuitas awal akun < `bot_capital`. `bot_capital_matches` memaksa kecocokan eksak antara nilai tersimpan dan konfigurasi: state lama tanpa `bot_capital` (saat konfigurasi `Some`), perubahan nilai, penghapusan `bot_capital`, maupun state yang hanya memiliki salah satu dari `bot_capital`/`account_baseline` (atau `account_baseline <= 0`/non-finite) ditolak fail-closed agar drawdown historis tidak ter-reset. Tidak dipakai backtest. |
+| `brake_enabled` / `[strategy.brake]` | `false` (default struct) / `true` (`bot.example.toml`) | Rem entry (2A.7): hanya menahan entry baru, tidak pernah menahan sinyal keluar, stop-loss, atau kill switch. Default di `bot.example.toml`: jeda `cooldown_bars = 1` setelah keluar; `stop_streak_count = 2` dalam `24` bar mengunci `12` bar; drawdown `dd_threshold = 0.05` dalam `72` bar (minimal `3` trade) mengunci `24` bar. Riwayat keluar disimpan ke `brake_state.toml` agar kunci bertahan saat restart. |
+
+> **Pengaman startup & timer (2A.1 sampai 2A.4):** sebelum `LiveNode::run()` pada mode demo/live, `bot-engine::reconcile::reconcile_on_startup` mencocokkan `position_state.toml` dengan saldo base dan order terbuka (`Order` dan `StopOrder`) di Bybit Spot: memasang ulang stop bila posisi tanpa stop masih di atas harga stop, menutup segera bila harga sudah di bawah stop, membersihkan file bila stop terisi saat bot mati, atau masuk mode `StartupPosition::Blocked` (menolak entry tanpa menjual aset) bila ditemukan saldo asing tanpa catatan posisi. Saat berjalan, strategi memuat `ema_slow * 4` bar historis untuk memanaskan EMA tanpa mengirim order, menjaga konfirmasi stop 10 detik setelah beli terisi, dan menjalankan timer 5 detik (`KILL_POLL_ALERT`) untuk memeriksa `killed` di `state_path` serta mengulang penutupan posisi gagal tanpa menunggu bar berikutnya.
 
 > **Perilaku `Action::Flatten`:** saat `state_write_blocked` aktif, file state gagal dimuat/korup, `bot_capital_matches` gagal, atau kill switch aktif (`killed = true` di disk/`RiskGuard` maupun kill manual), `EmaRiskLogic` mengembalikan `Action::Flatten` bila masih ada posisi terbuka (`Action::Hold` bila datar). `EmaRiskStrategy::flatten()` menghapus `pending_stop`, membatalkan seluruh order (`cancel_all_orders`), dan menutup seluruh posisi (`close_all_positions`). Selama `check_saved_state()` atau `persist()` gagal karena disk, state di disk tidak ditimpa dan `killed` bersifat monotonik.
 
@@ -184,7 +188,7 @@ audit sudah berisi kill switch dari `bot-web`.
 | `GET /api/pnl` | Sesi | `200` ringkasan PnL mode aktif dari DB (tanpa parameter query); `400`; `401`; `503` DB tidak tersedia |
 | `GET /api/trades` | Sesi | `200` daftar order dari DB (`?limit=N`); `400`; `401`; `503` DB tidak tersedia |
 | `GET /api/audit` | Sesi | `200` log audit dari DB (`?limit=N`); `400`; `401`; `503` DB tidak tersedia |
-| `POST /api/kill` | Sesi + CSRF | Wajib `Content-Type: application/json` (`415`), `x-csrf-token` valid (`403`), `{"confirm":true}` (`400`). Set `killed = true` atomik via `lock_state_file_with_timeout` (5 dtk). Error: `401` belum login, `409` state belum ada (`Missing`), `422` non-reguler/symlink/korup (`Unsafe`/`Corrupt`), `503` kunci sibuk (`Busy`), `500` error I/O (`Io`) |
+| `POST /api/kill` | Sesi + CSRF | Wajib `Content-Type: application/json` (`415`), `x-csrf-token` valid (`403`), `{"confirm":true}` (`400`). Set `killed = true` atomik via `lock_state_file_with_timeout` (5 dtk) sambil mempertahankan field lain (`daily_utc_day`, `daily_start_equity`, `accrued_sell_tax`, dll.); bila file state belum ada sebelum bar pertama, file dibuat atomik (`start_equity = 0.0, killed = true`) dan membalas `200`. Error: `401` belum login, `422` non-reguler/symlink/korup (`Unsafe`/`Corrupt`), `503` kunci sibuk (`Busy`), `500` error I/O (`Io`) |
 | `POST /api/logout` | Sesi + CSRF | Wajib `Content-Type: application/json` (`415`), `x-csrf-token` valid (`403`), `401` tanpa sesi valid; `200` menghapus sesi dan cookie (`Max-Age=0`) |
 
 Seluruh rute dapat mengembalikan `403` saat header `Host`/authority kosong, ganda, tidak valid, atau
@@ -208,15 +212,13 @@ non-loopback ketika `with_loopback_host_check` aktif, serta `408` saat melewati 
 - **Holdout terkunci:** `HOLDOUT_FRACTION = 0.2` dipotong dari data mentah *sebelum* rekayasa fitur
   (`split_raw_holdout`) agar bar holdout tidak tersentuh selama tuning/kalibrasi. Secara default holdout
   terkunci dan hanya dievaluasi bila flag `--eval-holdout` diberikan.
-- **Walk-forward & Optuna:** `HORIZON = 4`, `EMBARGO = HORIZON`, biaya `FEE = 0.001`/order (`0.2%`
-  round-trip), `folds = 5`, tuning Optuna deterministik (`seed = 42`, batas `n_trials` 1–50) hanya pada
-  segmen in-sample 80%.
+- **Walk-forward & Optuna:** `HORIZON = 4`, `EMBARGO = HORIZON`, biaya `FEE = 0.001`/order ditambah pajak jual `SELL_TAX = 0.01` (`--sell-tax`, divalidasi `0.0..=0.05`, total round-trip `2 * FEE + SELL_TAX` = `1,2%` bawaan), `folds = 5`, tuning Optuna deterministik (`seed = 42`, batas `n_trials` 1-50) hanya pada segmen in-sample 80%.
 - **`threshold=auto` & abstain:** bawaan `"auto"` mengkalibrasi threshold secara kronologis ber-embargo
-  dari skor OOF internal di atas probabilitas break-even pasca-biaya. Bila tidak ada kandidat memenuhi
+  dari skor OOF internal di atas probabilitas break-even pasca-biaya dan pasca-pajak jual. Bila tidak ada kandidat memenuhi
   `min_trades`, `pnl_sum` terbaik `<= 0`, atau data internal terlalu kecil, kalibrasi melakukan abstain
   (`threshold = 1.0`, `abstained = True`). Jika seluruh fold CV abstain (`cv_all_abstained`) atau
   kalibrasi akhir abstain (`final_abstained`), ekspor file ONNX **dilewati** (`exported = false`),
-  sementara metadata `<out>.meta.json` **tetap ditulis** (memuat set fitur, threshold, status abstain,
+  sementara metadata `<out>.meta.json` **tetap ditulis** (memuat set fitur, `sell_tax`, threshold, status abstain,
   `exported`, parameter run, `mean_auc`, `total_trades`, dan `holdout_locked`).
 
 ## Status hukum (dicatat 26 Des 2026)

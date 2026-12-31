@@ -84,7 +84,7 @@ pub fn run_ema_cross(
             None
         };
         if let Some(px) = exit_px {
-            let proceeds = qty * px * (1.0 - risk.fee_rate);
+            let proceeds = qty * px * (1.0 - risk.fee_rate - risk.sell_tax_rate);
             if proceeds > entry_cost {
                 wins += 1;
             }
@@ -114,7 +114,7 @@ pub fn run_ema_cross(
         }
     }
     let last = candles.last().map(|c| c.close).unwrap_or(0.0);
-    let final_equity = cash + qty * last * (1.0 - risk.fee_rate);
+    let final_equity = cash + qty * last * (1.0 - risk.fee_rate - risk.sell_tax_rate);
     Report {
         return_pct: (final_equity / start_equity - 1.0) * 100.0,
         max_drawdown_pct: max_dd * 100.0,
@@ -138,6 +138,7 @@ mod tests {
             max_total_drawdown: 0.10,
             max_open_positions: 1,
             fee_rate: 0.001,
+            sell_tax_rate: 0.0,
         }
     }
 
