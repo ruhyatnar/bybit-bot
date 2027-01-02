@@ -3,7 +3,49 @@
 Setiap fase punya syarat lulus. Jika belum lulus, jangan lanjut; perbaiki dulu.
 Prompt untuk memulai tiap fase di Claude Code ada di `docs/PROMPTS.md`.
 
-## Status saat ini (31 Des 2026)
+## Status saat ini (2 Jan 2027)
+
+### Checkpoint mesin Fedora 45 (2 Jan 2027)
+
+- **Lingkungan lokal baru terverifikasi:** Fedora Linux 45 (`kernel-7.3.11-300.fc45.x86_64`, AMD Ryzen 7 170,
+  16 thread, RAM 14 GiB + swap 8,0 GiB, disk bebas ~171G). `scripts/check-deps.sh` seluruhnya `OK`: `git 2.98.0`,
+  `claude 2.1.358` (`claude doctor` bersih), `rustc`/`cargo 1.100.1`, `cc` (GCC 16.2.1), `clang 23.1.8`,
+  `lld 23.1.8`, `uv 0.14.0`, `docker 29.10.2`, `docker compose 5.8.1`, `sqlx-cli 0.9.1`,
+  `wasm32-unknown-unknown`, dan `wasm-bindgen-cli 0.2.130` (`podman 6.2.1` + `podman-compose 1.6.0` juga
+  terpasang). Layanan `docker` `active` dan `enabled`, serta user lokal sudah masuk grup `docker` (shell
+  lama perlu logout/login atau `newgrp docker` agar izin soket `/var/run/docker.sock` berlaku).
+- **Artefak lokal (gitignored):** `config/bot.toml` (`mode = "demo"`), `.env` (`chmod 600`),
+  `target/bot-web-ui/` (`bot_web_ui.js` 44K, `bot_web_ui_bg.wasm` 3,3M), `research/.venv` (CPython 3.13.18,
+  31 paket), dan `data/BTCUSDT_1h.csv` (17.519 bar, `2025-01-02T07:00Z` s.d. `2027-01-02T05:00Z`).
+- **Hasil verifikasi (2 Jan 2027):**
+  - Lulus: `cargo fmt --check`, `cargo clippy` (workspace, `bot-web-ui` WASM, `bot-engine`, `bot-agent`),
+    `scripts/build-web-ui.sh`, `bot-core` (74), `bot-db` (4 + 3 ignored DB), `bot-notify` (7), `bot-web`
+    (2 unit + 39 integrasi + 8 `ui_contract` + 1 ignored DB), `bot-web-ui` (19), `bot-agent` (8 + 2 ignored
+    DB), `research` pytest (34 lulus, 1 warning sklearn `enable_iterative_imputer`).
+  - `bot-engine`: 68 lulus, 1 gagal — `backtest::tests::phase1_btc_1h_backtest_unchanged_without_tax_or_brake`
+    gagal hanya karena `data/BTCUSDT_1h.csv` adalah unduhan 730 hari terbaru (`2025-01-02` s.d. `2027-01-02`),
+    bukan snapshot Fase 1 (`2024-12-27` s.d. `2026-12-27`): `trades: 101` (vs `104`), `net_pnl: -1006.64`
+    (vs `-1002.60`), `total_fees: 434.53` (vs `447.65`). Tes dan skrip tidak diubah.
+- **Koneksi Bybit Demo (2 Jan 2027):** `probe_demo_stop --config config/bot.toml --verify-only` lulus
+  baca-saja (0 `Order` terbuka, 0 `StopOrder` terbuka; terdapat sisa debu BTC `0.00000177` BTC, dicatat di
+  2B.5). Saldo USDT dan kredensial tidak dicatat di repo.
+- **Kelengkapan `.env` (status ada/kosong saja, tanpa membaca nilai):** `BYBIT_DEMO_API_KEY`,
+  `BYBIT_DEMO_API_SECRET`, `DATABASE_URL`, dan `LIVE_TRADING_ENABLED` terisi (bawaan `.env.example` =
+  `false`); `POSTGRES_PASSWORD`, `GRAFANA_ADMIN_PASSWORD`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`,
+  `ANTHROPIC_API_KEY`, `BYBIT_API_KEY`, dan `BYBIT_API_SECRET` masih kosong; `WEB_USERNAME` dan `WEB_PASSWORD`
+  belum ada.
+- **Lanjut di sesi berikutnya:**
+  1. Isi `POSTGRES_PASSWORD`, `GRAFANA_ADMIN_PASSWORD`, dan sesuaikan password `DATABASE_URL` di `.env`
+     (serta `WEB_USERNAME`/`WEB_PASSWORD` untuk `bot-web`); refresh sesi grup Docker (logout/login atau
+     `newgrp docker`).
+  2. Jalankan `docker compose up -d` (semua port 5432/9090/3000/8080/9898 masih kosong), siapkan DB `bot_test`,
+     jalankan `sqlx migrate run --source migrations`, lalu tes `--ignored` (`bot-db`, `bot-web`, `bot-agent`).
+  3. Lanjutkan uji langsung Bybit Demo untuk menutup 2A.1 (`probe_demo_stop --execute`), 2A.2 (matikan paksa
+     saat pegang posisi), dan 2A.4 (kill switch <= 15 detik). Perhatikan sisa debu BTC `0.00000177` BTC (2B.5).
+  4. Opsional: ganti `data/BTCUSDT_1h.csv` dengan snapshot persis `2024-12-27` s.d. `2026-12-27` bila ingin
+     tes regresi `phase1_btc_1h_backtest_unchanged_without_tax_or_brake` hijau.
+
+### Ringkasan sebelumnya (31 Des 2026)
 
 Per 31 Des 2026, UI dashboard `bot-web` sudah berpindah dari HTML/CSS/JS statis ke Leptos 0.8.23 CSR
 (WebAssembly, `crates/bot-web-ui`) bersama endpoint `GET /api/candles` (CSV `strategy.data_path`).
@@ -336,6 +378,9 @@ Kerjakan berurutan. Semua butir masuk baris "Berisiko" di `AGENTS.md`: tes yang 
     Terverifikasi: Linux CachyOS `7.4.0-6-cachyos` x86_64, AMD Ryzen 7 170 (8 inti/16 thread), RAM 14 GiB + swap
     14 GiB (sekitar 8,4 GiB tersedia), NVMe 220G (102G bebas), systemd 263, Docker 29.10.2 dengan `postgres:17`,
     `prometheus:v3.5.0`, dan `grafana:12.4.0` sudah berjalan, `chrony` sinkron (selisih sekitar 0,02 ms).
+  - Pembaruan host (2 Jan 2027): lingkungan dev juga disiapkan di Fedora Linux 45
+    (`kernel-7.3.11-300.fc45.x86_64`, Ryzen 7 170, 16 thread, RAM 14 GiB + swap 8,0 GiB, disk bebas ~171G);
+    Docker `29.10.2` + Compose `5.8.1` aktif (`docker compose up -d` menunggu password di `.env`).
 - [ ] **2B.4 `docs/OPERASI.md`.** Cara memasang, memeriksa, menutup posisi manual saat bot mati, memulihkan cadangan, dan
       menyalakan bot lagi setelah kill switch. Sekarang mematikan kill switch berarti menghapus file state, yang juga
       menghapus modal awal; sediakan perintah khusus pemilik yang mencatat titik awal barunya.
@@ -346,6 +391,8 @@ Kerjakan berurutan. Semua butir masuk baris "Berisiko" di `AGENTS.md`: tes yang 
   - Lulus bila: hanya satu bot memakai kunci itu, dan saldo BTC nol sebelum start pertama.
   - Keputusan 31 Des 2026: kunci demo bot Rust terpisah dari kunci VPS bot Python, dan bot Rust berjalan di mesin
     lokal (spesifikasi di 2B.3).
+  - Catatan (2 Jan 2027): `probe_demo_stop --verify-only` mendeteksi sisa debu `0.00000177` BTC (bukan nol
+    tepat) pada akun demo; periksa ambang debu/pembersihan sebelum hitungan 4 minggu dimulai.
 
 ### Syarat lulus Fase 2
 
