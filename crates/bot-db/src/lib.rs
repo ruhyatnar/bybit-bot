@@ -355,6 +355,190 @@ pub async fn insert_trial(pool: &PgPool, t: &NewTrial) -> DbResult<i64> {
     .await
 }
 
+/// Baris order dari engine untuk upsert ke tabel `orders` (2B.1).
+#[derive(Debug, Clone, PartialEq)]
+pub struct OrderUpsert {
+    pub client_order_id: String,
+    pub venue_order_id: Option<String>,
+    pub symbol: String,
+    pub side: String,
+    pub order_type: String,
+    pub qty: f64,
+    pub price: Option<f64>,
+    pub status: String,
+    pub mode: String,
+}
+
+pub async fn upsert_order(pool: &PgPool, o: &OrderUpsert) -> DbResult<()> {
+    sqlx::query(
+        "INSERT INTO orders (client_order_id, venue_order_id, symbol, side, order_type, qty, price, status, mode) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+         ON CONFLICT (client_order_id) DO UPDATE SET \
+           venue_order_id = COALESCE(EXCLUDED.venue_order_id, orders.venue_order_id), \
+           qty = CASE WHEN EXCLUDED.qty > 0 THEN EXCLUDED.qty ELSE orders.qty END, \
+           price = COALESCE(EXCLUDED.price, orders.price), \
+           status = CASE \
+             WHEN orders.status IN ('filled', 'canceled', 'rejected', 'denied', 'expired') \
+                  AND EXCLUDED.status NOT IN ('filled', 'canceled', 'rejected', 'denied', 'expired') \
+             THEN orders.status \
+             ELSE EXCLUDED.status \
+           END, \
+           updated_at = now()",
+    )
+    .bind(&o.client_order_id)
+    .bind(&o.venue_order_id)
+    .bind(&o.symbol)
+    .bind(&o.side)
+    .bind(&o.order_type)
+    .bind(o.qty)
+    .bind(o.price)
+    .bind(&o.status)
+    .bind(&o.mode)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Catat posisi baru yang terbuka dari fill beli engine (2B.1).
+#[allow(clippy::too_many_arguments)]
+pub async fn open_position(
+    pool: &PgPool,
+    symbol: &str,
+    side: &str,
+    qty: f64,
+    entry_price: f64,
+    stop_price: Option<f64>,
+    fees: f64,
+    mode: &str,
+) -> DbResult<i64> {
+    sqlx::query_scalar::<_, i64>(
+        "INSERT INTO positions (symbol, side, qty, entry_price, stop_price, fees, mode) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id",
+    )
+    .bind(symbol)
+    .bind(side)
+    .bind(qty)
+    .bind(entry_price)
+    .bind(stop_price)
+    .bind(fees)
+    .bind(mode)
+    .fetch_one(pool)
+    .await
+}
+
+/// Tutup posisi terbuka terbaru untuk `(symbol, mode)` (maks. 1 posisi terbuka pada desain bot).
+pub async fn close_latest_position(
+    pool: &PgPool,
+    symbol: &str,
+    mode: &str,
+    exit_price: Option<f64>,
+    realized_pnl: f64,
+    total_fees: f64,
+) -> DbResult<Option<i64>> {
+    sqlx::query_scalar::<_, i64>(
+        "UPDATE positions SET exit_price = $3, realized_pnl = $4, fees = $5, closed_at = now() \
+         WHERE id = ( \
+           SELECT id FROM positions \
+           WHERE symbol = $1 AND mode = $2 AND closed_at IS NULL \
+           ORDER BY opened_at DESC, id DESC LIMIT 1 \
+         ) RETURNING id",
+    )
+    .bind(symbol)
+    .bind(mode)
+    .bind(exit_price)
+    .bind(realized_pnl)
+    .bind(total_fees)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Jurnal satu sinyal entry (diterima maupun ditolak) beserta 17 fitur `compute_v2` (2B.1).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewSignal {
+    pub symbol: String,
+    pub mode: String,
+    pub bar_ts_ms: i64,
+    pub price: f64,
+    pub stop_price: Option<f64>,
+    pub qty: Option<f64>,
+    pub accepted: bool,
+    pub reason: Option<String>,
+    pub features_json: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, sqlx::FromRow)]
+pub struct SignalRow {
+    pub id: i64,
+    pub symbol: String,
+    pub mode: String,
+    pub bar_ts: i64,
+    pub price: f64,
+    pub stop_price: Option<f64>,
+    pub qty: Option<f64>,
+    pub accepted: bool,
+    pub reason: Option<String>,
+    pub features: String,
+    pub created_at: i64,
+}
+
+/// Simpan satu sinyal entry; duplikat `(symbol, mode, bar_ts)` dilewati tanpa galat.
+pub async fn insert_signal(pool: &PgPool, s: &NewSignal) -> DbResult<Option<i64>> {
+    sqlx::query_scalar::<_, i64>(
+        "INSERT INTO signals (symbol, mode, bar_ts, price, stop_price, qty, accepted, reason, features) \
+         SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9::text::jsonb \
+         WHERE NOT EXISTS ( \
+           SELECT 1 FROM signals WHERE symbol = $1 AND mode = $2 AND bar_ts = $3 \
+         ) RETURNING id",
+    )
+    .bind(&s.symbol)
+    .bind(&s.mode)
+    .bind(s.bar_ts_ms)
+    .bind(s.price)
+    .bind(s.stop_price)
+    .bind(s.qty)
+    .bind(s.accepted)
+    .bind(&s.reason)
+    .bind(&s.features_json)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn list_signals(pool: &PgPool, limit: i64) -> DbResult<Vec<SignalRow>> {
+    sqlx::query_as::<_, SignalRow>(
+        "SELECT id, symbol, mode, bar_ts, price, stop_price, qty, accepted, reason, \
+         features::text AS features, EXTRACT(EPOCH FROM created_at)::BIGINT AS created_at \
+         FROM signals ORDER BY bar_ts DESC, id DESC LIMIT $1",
+    )
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+}
+
+/// Daftar `(client_order_id, venue_order_id)` yang sudah tercatat di `orders` dalam `since_hours`
+/// jam terakhir untuk pemeriksa order tidak dikenal (2B.2).
+pub async fn known_order_ids(
+    pool: &PgPool,
+    since_hours: i32,
+) -> DbResult<(Vec<String>, Vec<String>)> {
+    let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT client_order_id, venue_order_id FROM orders \
+         WHERE updated_at >= now() - make_interval(hours => $1) \
+            OR status NOT IN ('filled', 'canceled', 'rejected', 'denied', 'expired')",
+    )
+    .bind(since_hours)
+    .fetch_all(pool)
+    .await?;
+    let mut clients = Vec::with_capacity(rows.len());
+    let mut venues = Vec::new();
+    for (c, v) in rows {
+        clients.push(c);
+        if let Some(vid) = v.filter(|s| !s.is_empty()) {
+            venues.push(vid);
+        }
+    }
+    Ok((clients, venues))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -582,5 +766,98 @@ mod tests {
         h.abort();
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[ignore = "butuh PostgreSQL: set DATABASE_URL lalu cargo test -p bot-db -- --ignored"]
+    async fn engine_writer_dan_signals_roundtrip() {
+        let _kunci = DB_LOCK.lock().await;
+        let pool = pool_from_env().expect("DATABASE_URL harus diset");
+        MIGRATOR.run(&pool).await.expect("migrasi");
+
+        let cid = format!("tes-upsert-{}", std::process::id());
+        let vid = format!("venue-{}", std::process::id());
+        let mut o = OrderUpsert {
+            client_order_id: cid.clone(),
+            venue_order_id: None,
+            symbol: "BTCUSDT".into(),
+            side: "buy".into(),
+            order_type: "market".into(),
+            qty: 0.001,
+            price: None,
+            status: "submitted".into(),
+            mode: "backtest".into(),
+        };
+        upsert_order(&pool, &o).await.unwrap();
+        o.venue_order_id = Some(vid.clone());
+        o.price = Some(50_000.0);
+        o.status = "filled".into();
+        upsert_order(&pool, &o).await.unwrap();
+        // Status terminal tidak boleh mundur akibat event terlambat.
+        o.status = "accepted".into();
+        upsert_order(&pool, &o).await.unwrap();
+        let persisted_status: String =
+            sqlx::query_scalar("SELECT status FROM orders WHERE client_order_id = $1")
+                .bind(&cid)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(persisted_status, "filled");
+
+        // Order terbuka lebih tua dari rentang lookback tetap dianggap dikenal.
+        let old_cid = format!("tes-open-old-{}", std::process::id());
+        sqlx::query(
+            "INSERT INTO orders (client_order_id, venue_order_id, symbol, side, order_type, qty, price, status, mode, created_at, updated_at) \
+             VALUES ($1, $2, 'BTCUSDT', 'sell', 'stop_market', 0.001, 49000.0, 'accepted', 'backtest', now() - interval '72 hours', now() - interval '72 hours')",
+        )
+        .bind(&old_cid)
+        .bind(format!("old-venue-{}", std::process::id()))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let (clients, venues) = known_order_ids(&pool, 24).await.unwrap();
+        assert!(clients.contains(&cid));
+        assert!(clients.contains(&old_cid));
+        assert!(venues.contains(&vid));
+
+        let pos_id = open_position(
+            &pool,
+            "BTCUSDT",
+            "buy",
+            0.001,
+            50_000.0,
+            Some(49_000.0),
+            0.05,
+            "backtest",
+        )
+        .await
+        .unwrap();
+        let closed_id =
+            close_latest_position(&pool, "BTCUSDT", "backtest", Some(50_500.0), 0.39, 0.10)
+                .await
+                .unwrap();
+        assert_eq!(closed_id, Some(pos_id));
+
+        let sig_ts = 1_700_000_000_000 + std::process::id() as i64;
+        let sig_payload = NewSignal {
+            symbol: "BTCUSDT".into(),
+            mode: "backtest".into(),
+            bar_ts_ms: sig_ts,
+            price: 50_000.0,
+            stop_price: Some(49_000.0),
+            qty: Some(0.001),
+            accepted: false,
+            reason: Some("rem entry".into()),
+            features_json: r#"{"ret_1":0.01}"#.into(),
+        };
+        let sig_id = insert_signal(&pool, &sig_payload)
+            .await
+            .unwrap()
+            .expect("sinyal baru harus tersimpan");
+        assert!(sig_id > 0);
+        assert_eq!(insert_signal(&pool, &sig_payload).await.unwrap(), None);
+        let listed = list_signals(&pool, 20).await.unwrap();
+        assert!(listed.iter().any(|s| s.id == sig_id && !s.accepted));
     }
 }

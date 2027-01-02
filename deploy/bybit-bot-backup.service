@@ -1,0 +1,8 @@
+[Unit]
+Description=Cadangan harian PostgreSQL dan state bybit-bot (tanpa .env)
+After=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/bybit-bot
+ExecStart=/usr/bin/bash /opt/bybit-bot/deploy/backup.sh

@@ -3,15 +3,32 @@
 //! Keputusan ada di [`EmaRiskLogic`] (murni, diuji tanpa engine). [`EmaRiskStrategy`] hanya
 //! menerjemahkan keputusan itu menjadi order NautilusTrader.
 
-use std::{cell::RefCell, fmt::Debug, num::NonZeroUsize, path::PathBuf, rc::Rc, sync::Arc};
+use std::{
+    cell::RefCell,
+    collections::VecDeque,
+    fmt::Debug,
+    num::NonZeroUsize,
+    path::PathBuf,
+    rc::Rc,
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
-use crate::{StartupPosition, data::SIZE_PRECISION, metrics::Metrics};
+use crate::{
+    StartupPosition,
+    data::SIZE_PRECISION,
+    db_writer::{self, DbEvent, DbWriter},
+    metrics::Metrics,
+    spot_stop::{self, SpotStopEvent, SpotStopHandle},
+};
 use bot_core::{
     brake::{self, EntryBrake, EntryBrakeState},
     config::{RiskConfig, StrategyConfig},
+    features,
     position_state::{self, OpenPositionState},
     risk::{Decision, RiskGuard, RiskState},
 };
+use bot_db::{NewSignal, OrderUpsert};
 use bot_notify::{Event, Notifier};
 use nautilus_common::{actor::DataActor, timer::TimeEvent};
 use nautilus_core::{DurationNanos, UnixNanos};
@@ -27,7 +44,7 @@ use nautilus_model::{
         OrderAccepted, OrderCanceled, OrderDenied, OrderExpired, OrderFilled, OrderRejected,
         OrderSubmitted, PositionClosed,
     },
-    identifiers::{ClientOrderId, InstrumentId, StrategyId},
+    identifiers::{ClientOrderId, InstrumentId, StrategyId, VenueOrderId},
     orders::Order,
     types::{Currency, Price, Quantity},
 };
@@ -57,6 +74,70 @@ const KILL_POLL_ALERT: &str = "kill_poll";
 /// Bar historis yang dimuat saat start = `ema_slow` x pengali ini, agar EMA konvergen.
 pub const WARMUP_BARS_MULTIPLIER: usize = 4;
 
+/// Interval pengecekan ulang StopOrder aktif di bursa (kelipatan tick `kill_poll` 5 detik).
+const SPOT_STOP_CHECK_TICKS: u8 = 6;
+/// Jumlah bar terakhir yang disimpan untuk menghitung 17 fitur `compute_v2` (jurnal 2B.1).
+const FEATURE_WINDOW_BARS: usize = 200;
+
+fn side_str(side: OrderSide) -> &'static str {
+    match side {
+        OrderSide::Buy => "buy",
+        _ => "sell",
+    }
+}
+
+fn order_type_str(ot: OrderType) -> String {
+    match ot {
+        OrderType::Market => "market".into(),
+        OrderType::StopMarket => "stop_market".into(),
+        OrderType::Limit => "limit".into(),
+        other => format!("{other:?}").to_ascii_lowercase(),
+    }
+}
+
+fn raw_symbol(instrument_id: InstrumentId) -> String {
+    let s = instrument_id.symbol.as_str();
+    s.strip_suffix("-SPOT").unwrap_or(s).to_string()
+}
+
+fn write_heartbeat(path: &std::path::Path, in_position: bool, killed: bool) {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let body = format!("{secs} {} {}\n", u8::from(in_position), u8::from(killed));
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if !parent.as_os_str().is_empty() && std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let tmp = parent.join(format!(
+        ".{}.tmp",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("heartbeat")
+    ));
+    let write_res = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(body.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        log::warn!("gagal menulis heartbeat {}: {e}", path.display());
+    }
+}
+
 /// Siklus hidup stop-loss setelah entry terisi. Keluar yang disengaja (`flatten`, exit, stop
 /// terisi, posisi tertutup) selalu kembali ke `None` sebelum bursa membatalkan stop, sehingga
 /// pembatalan itu tidak dianggap alarm.
@@ -64,10 +145,17 @@ pub const WARMUP_BARS_MULTIPLIER: usize = 4;
 pub enum StopState {
     #[default]
     None,
-    /// Sudah dikirim, menunggu `OrderAccepted` sebelum `deadline_ns` (timer `stop_confirm` aktif).
+    /// Sudah dikirim lewat Nautilus (backtest), menunggu `OrderAccepted` sebelum `deadline_ns`.
     Submitted { id: ClientOrderId, deadline_ns: u64 },
-    /// Terkonfirmasi aktif di bursa.
+    /// Terkonfirmasi aktif di Nautilus (backtest).
     Active(ClientOrderId),
+    /// Sudah dikirim lewat `spot_stop` (`orderFilter: "StopOrder"`), menunggu polling aktif.
+    SubmittedSpot { link_id: String, deadline_ns: u64 },
+    /// Terkonfirmasi aktif di `/v5/order/realtime?orderFilter=StopOrder`.
+    ActiveSpot {
+        link_id: String,
+        venue_order_id: String,
+    },
 }
 
 impl StopState {
@@ -80,17 +168,89 @@ impl StopState {
         false
     }
 
+    /// True bila `link_id` adalah stop spot yang ditunggu; status menjadi `ActiveSpot`.
+    pub fn on_spot_confirmed(&mut self, link_id: &str, venue_order_id: &str) -> bool {
+        if matches!(self, Self::SubmittedSpot { link_id: l, .. } if l == link_id) {
+            *self = Self::ActiveSpot {
+                link_id: link_id.to_string(),
+                venue_order_id: venue_order_id.to_string(),
+            };
+            return true;
+        }
+        false
+    }
+
     pub fn is_submitted(&self) -> bool {
-        matches!(self, Self::Submitted { .. })
+        matches!(self, Self::Submitted { .. } | Self::SubmittedSpot { .. })
     }
 
     pub fn is_tracking(&self, id: &ClientOrderId) -> bool {
-        matches!(self, Self::Submitted { id: s, .. } | Self::Active(s) if s == id)
+        let raw = id.as_str();
+        match self {
+            Self::None => false,
+            Self::Submitted { id: s, .. } | Self::Active(s) => s == id,
+            Self::SubmittedSpot { link_id, .. } => link_id == raw,
+            Self::ActiveSpot {
+                link_id,
+                venue_order_id,
+            } => (!link_id.is_empty() && link_id == raw) || venue_order_id == raw,
+        }
+    }
+
+    pub fn is_tracking_fill(
+        &self,
+        client_order_id: &ClientOrderId,
+        venue_order_id: &VenueOrderId,
+    ) -> bool {
+        let v_raw = venue_order_id.as_str();
+        let c_raw = client_order_id.as_str();
+        match self {
+            Self::None => false,
+            Self::Submitted { id, .. } | Self::Active(id) => id == client_order_id,
+            Self::SubmittedSpot { link_id, .. } => link_id == c_raw,
+            Self::ActiveSpot {
+                link_id,
+                venue_order_id: tracked_v,
+            } => (!link_id.is_empty() && link_id == c_raw) || tracked_v == v_raw,
+        }
+    }
+
+    pub fn is_tracking_spot(&self, venue_order_id: &str, link_id: &str) -> bool {
+        match self {
+            Self::SubmittedSpot { link_id: l, .. } => !link_id.is_empty() && l == link_id,
+            Self::ActiveSpot {
+                link_id: l,
+                venue_order_id: v,
+            } => (!v.is_empty() && v == venue_order_id) || (!link_id.is_empty() && l == link_id),
+            _ => false,
+        }
+    }
+
+    /// Kembalikan `(venue_order_id, link_id)` bila stop saat ini dikelola `spot_stop`.
+    pub fn spot_ids(&self) -> Option<(Option<String>, Option<String>)> {
+        match self {
+            Self::SubmittedSpot { link_id, .. } => {
+                Some((None, (!link_id.is_empty()).then(|| link_id.clone())))
+            }
+            Self::ActiveSpot {
+                link_id,
+                venue_order_id,
+            } => Some((
+                (!venue_order_id.is_empty()).then(|| venue_order_id.clone()),
+                (!link_id.is_empty()).then(|| link_id.clone()),
+            )),
+            _ => None,
+        }
     }
 
     /// True bila waktu sudah melewati `deadline_ns`, stop belum terkonfirmasi, dan posisi terbuka.
     pub fn timed_out(&self, now_ns: u64, in_position: bool) -> bool {
-        in_position && matches!(self, Self::Submitted { deadline_ns, .. } if now_ns >= *deadline_ns)
+        in_position
+            && matches!(
+                self,
+                Self::Submitted { deadline_ns, .. } | Self::SubmittedSpot { deadline_ns, .. }
+                if now_ns >= *deadline_ns
+            )
     }
 
     /// True bila stop yang dilacak dibatalkan/kedaluwarsa saat posisi masih terbuka.
@@ -781,6 +941,8 @@ pub struct EmaRiskStrategy {
     logic: EmaRiskLogic,
     pending_stop: Option<f64>,
     stop_state: StopState,
+    spot_stop: Option<SpotStopHandle>,
+    spot_stop_check_ticks: u8,
     recovered_position: Option<OpenPositionState>,
     startup_blocked: Option<&'static str>,
     tracked_position: Option<OpenPositionState>,
@@ -800,6 +962,10 @@ pub struct EmaRiskStrategy {
     journal: Rc<RefCell<Journal>>,
     metrics: Arc<Metrics>,
     notifier: Notifier,
+    db_writer: DbWriter,
+    heartbeat_path: Option<PathBuf>,
+    ohlcv_window: VecDeque<(f64, f64, f64, f64, f64)>,
+    open_pos_fees: f64,
     mode: String,
     /// Nilai `is_killed()` pada bar sebelumnya, agar notifikasi kill hanya terkirim sekali.
     was_killed: bool,
@@ -831,6 +997,8 @@ impl EmaRiskStrategy {
             logic: EmaRiskLogic::new(risk, cfg),
             pending_stop: None,
             stop_state: StopState::None,
+            spot_stop: None,
+            spot_stop_check_ticks: 0,
             recovered_position: None,
             startup_blocked: None,
             tracked_position: None,
@@ -846,9 +1014,127 @@ impl EmaRiskStrategy {
             journal,
             metrics: Arc::default(),
             notifier: Notifier::disabled(),
+            db_writer: DbWriter::disabled(),
+            heartbeat_path: None,
+            ohlcv_window: VecDeque::with_capacity(FEATURE_WINDOW_BARS),
+            open_pos_fees: 0.0,
             mode: String::new(),
             was_killed: false,
         }
+    }
+
+    /// Penulis PostgreSQL non-blocking untuk order, posisi, dan jurnal sinyal (2B.1).
+    pub fn with_db_writer(mut self, db_writer: DbWriter) -> Self {
+        self.db_writer = db_writer;
+        self
+    }
+
+    /// Path file detak terpisah (bukan file state risiko) untuk pengawas 2B.3.
+    pub fn with_heartbeat_file(mut self, path: impl Into<PathBuf>) -> Self {
+        self.heartbeat_path = Some(path.into());
+        self
+    }
+
+    fn push_ohlcv(&mut self, bar: &Bar) {
+        if self.ohlcv_window.len() >= FEATURE_WINDOW_BARS {
+            self.ohlcv_window.pop_front();
+        }
+        self.ohlcv_window.push_back((
+            bar.open.as_f64(),
+            bar.high.as_f64(),
+            bar.low.as_f64(),
+            bar.close.as_f64(),
+            bar.volume.as_f64(),
+        ));
+    }
+
+    fn record_signal_db(
+        &self,
+        bar_ts_ns: u64,
+        price: f64,
+        stop_price: Option<f64>,
+        qty: Option<f64>,
+        accepted: bool,
+        reason: Option<&str>,
+    ) {
+        if !self.db_writer.is_enabled() {
+            return;
+        }
+        let n = self.ohlcv_window.len();
+        let mut o = Vec::with_capacity(n);
+        let mut h = Vec::with_capacity(n);
+        let mut l = Vec::with_capacity(n);
+        let mut c = Vec::with_capacity(n);
+        let mut v = Vec::with_capacity(n);
+        for &(bo, bh, bl, bc, bv) in &self.ohlcv_window {
+            o.push(bo);
+            h.push(bh);
+            l.push(bl);
+            c.push(bc);
+            v.push(bv);
+        }
+        let rows = if n > 0 {
+            features::compute_v2(&o, &h, &l, &c, &v)
+        } else {
+            Vec::new()
+        };
+        let features_json = db_writer::features_to_json(rows.last());
+        self.db_writer.send(DbEvent::Signal(NewSignal {
+            symbol: raw_symbol(self.instrument_id),
+            mode: self.mode.clone(),
+            bar_ts_ms: (bar_ts_ns / 1_000_000) as i64,
+            price,
+            stop_price,
+            qty,
+            accepted,
+            reason: reason.map(str::to_string),
+            features_json,
+        }));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_order_db(
+        &self,
+        client_order_id: &str,
+        venue_order_id: Option<&str>,
+        side: &str,
+        order_type: &str,
+        qty: f64,
+        price: Option<f64>,
+        status: &str,
+    ) {
+        if !self.db_writer.is_enabled() {
+            return;
+        }
+        self.db_writer.send(DbEvent::Order(OrderUpsert {
+            client_order_id: client_order_id.to_string(),
+            venue_order_id: venue_order_id.map(str::to_string),
+            symbol: raw_symbol(self.instrument_id),
+            side: side.to_string(),
+            order_type: order_type.to_string(),
+            qty,
+            price,
+            status: status.to_string(),
+            mode: self.mode.clone(),
+        }));
+    }
+
+    fn record_order_status_only(&self, id: &ClientOrderId, status: &str) {
+        if !self.db_writer.is_enabled() {
+            return;
+        }
+        let (side, ot, qty, price) =
+            self.cache()
+                .order(id)
+                .map_or(("sell", "market".to_string(), 0.0, None), |o| {
+                    (
+                        side_str(o.order_side()),
+                        order_type_str(o.order_type()),
+                        o.quantity().as_f64(),
+                        o.price().or(o.trigger_price()).map(|p| p.as_f64()),
+                    )
+                });
+        self.record_order_db(id.as_str(), None, side, &ot, qty, price, status);
     }
 
     /// Metrik dan notifikasi untuk demo/live; backtest memakai bawaan (tanpa kirim).
@@ -909,6 +1195,31 @@ impl EmaRiskStrategy {
         self
     }
 
+    /// Gunakan pekerja REST `orderFilter: "StopOrder"` untuk stop-loss spot (demo/live).
+    /// Backtest membiarkan `None` sehingga tetap memakai `StopMarket` bursa simulasi Nautilus.
+    pub fn with_spot_stop(mut self, handle: SpotStopHandle) -> Self {
+        self.spot_stop = Some(handle);
+        self.sync_recovered_spot_stop();
+        self
+    }
+
+    fn sync_recovered_spot_stop(&mut self) {
+        if self.spot_stop.is_none() {
+            return;
+        }
+        if let Some(id) = self
+            .recovered_position
+            .as_ref()
+            .and_then(|p| p.stop_order_id.as_deref())
+            .filter(|id| !id.trim().is_empty())
+        {
+            self.stop_state = StopState::ActiveSpot {
+                link_id: String::new(),
+                venue_order_id: id.trim().to_string(),
+            };
+        }
+    }
+
     /// Terapkan hasil rekonsiliasi startup (2A.2) sebelum `LiveNode::run()`.
     pub fn with_startup_position(mut self, pos: StartupPosition) -> Self {
         match pos {
@@ -920,6 +1231,7 @@ impl EmaRiskStrategy {
                 self.tracked_position = Some(p.clone());
                 self.recovered_position = Some(p);
                 self.startup_blocked = None;
+                self.sync_recovered_spot_stop();
             }
             StartupPosition::Blocked(reason) => {
                 self.recovered_position = None;
@@ -989,7 +1301,32 @@ impl EmaRiskStrategy {
 
     /// Cek kill switch tiap 5 detik: tutup posisi segera (sekali) dan ulangi bila gagal.
     fn kill_poll(&mut self) {
+        self.drain_spot_stop_events();
+        let in_position = !self.is_flat();
+        if let Some(handle) = self.spot_stop.clone()
+            && in_position
+            && let StopState::ActiveSpot {
+                link_id,
+                venue_order_id,
+            } = &self.stop_state
+        {
+            self.spot_stop_check_ticks = self.spot_stop_check_ticks.saturating_add(1);
+            if self.spot_stop_check_ticks >= SPOT_STOP_CHECK_TICKS {
+                self.spot_stop_check_ticks = 0;
+                let expected_qty = self
+                    .tracked_position
+                    .as_ref()
+                    .or(self.recovered_position.as_ref())
+                    .map_or(0.0, |p| p.qty);
+                handle.check_active(venue_order_id.clone(), link_id.clone(), expected_qty);
+            }
+        } else {
+            self.spot_stop_check_ticks = 0;
+        }
         let killed = self.logic.poll_kill_switch();
+        if let Some(hb) = self.heartbeat_path.clone() {
+            write_heartbeat(&hb, in_position, killed);
+        }
         if killed && !self.was_killed {
             self.was_killed = true;
             self.journal.borrow_mut().killed = true;
@@ -1076,13 +1413,108 @@ impl EmaRiskStrategy {
         }
     }
 
-    /// Lepas pelacakan stop dan batalkan timer konfirmasi.
+    /// Lepas pelacakan stop dan batalkan timer konfirmasi (tidak membatalkan stop di bursa).
     fn clear_stop(&mut self) {
-        // Timer hanya hidup selama `Submitted`; selain itu tidak perlu menyentuh clock.
+        // Timer hanya hidup selama `Submitted`/`SubmittedSpot`; selain itu tidak perlu menyentuh clock.
         if self.stop_state.is_submitted() {
             self.clock().cancel_timer(STOP_CONFIRM_ALERT);
         }
         self.stop_state = StopState::None;
+        self.spot_stop_check_ticks = 0;
+    }
+
+    fn cancel_spot_stop_if_active(&mut self) {
+        if let Some(handle) = &self.spot_stop
+            && let Some((venue_id, link_id)) = self.stop_state.spot_ids()
+        {
+            handle.cancel_stop(venue_id, link_id);
+        }
+    }
+
+    fn drain_spot_stop_events(&mut self) {
+        let Some(handle) = self.spot_stop.clone() else {
+            return;
+        };
+        for ev in handle.drain_events() {
+            match ev {
+                SpotStopEvent::Confirmed {
+                    link_id,
+                    venue_order_id,
+                } => {
+                    if self.stop_state.on_spot_confirmed(&link_id, &venue_order_id) {
+                        self.clock().cancel_timer(STOP_CONFIRM_ALERT);
+                        let (qty, trigger) = self
+                            .tracked_position
+                            .as_ref()
+                            .map_or((0.0, None), |p| (p.qty, Some(p.stop_price)));
+                        self.record_order_db(
+                            &link_id,
+                            Some(&venue_order_id),
+                            "sell",
+                            "stop_market",
+                            qty,
+                            trigger,
+                            "accepted",
+                        );
+                        let updated = self.tracked_position.as_mut().map(|pos| {
+                            pos.stop_order_id = Some(venue_order_id);
+                            pos.clone()
+                        });
+                        if let Some(pos) = updated {
+                            self.save_position_state(&pos);
+                        }
+                    }
+                }
+                SpotStopEvent::Failed { link_id, reason } => {
+                    if matches!(&self.stop_state, StopState::SubmittedSpot { link_id: l, .. } if l == &link_id)
+                    {
+                        self.record_order_db(
+                            &link_id,
+                            None,
+                            "sell",
+                            "stop_market",
+                            0.0,
+                            None,
+                            "rejected",
+                        );
+                        self.stop_guard_tripped(&format!("gagal dipasang: {reason}"));
+                    }
+                }
+                SpotStopEvent::Lost {
+                    venue_order_id,
+                    link_id,
+                    reason,
+                } => {
+                    if !self.is_flat()
+                        && self.stop_state.is_tracking_spot(&venue_order_id, &link_id)
+                    {
+                        self.record_order_db(
+                            &link_id,
+                            Some(&venue_order_id),
+                            "sell",
+                            "stop_market",
+                            0.0,
+                            None,
+                            "canceled",
+                        );
+                        self.stop_guard_tripped(&format!(
+                            "stop {venue_order_id} ({link_id}) hilang: {reason}"
+                        ));
+                    }
+                }
+                SpotStopEvent::CancelFailed {
+                    venue_order_id,
+                    link_id,
+                    reason,
+                } => {
+                    let msg = format!(
+                        "pembatalan stop (venue={venue_order_id:?}, link={link_id:?}) gagal: {reason}"
+                    );
+                    log::error!("stop-loss: {msg}");
+                    self.note_error("stop-loss", &msg);
+                }
+            }
+        }
     }
 
     /// Stop tidak terkonfirmasi atau hilang: posisi tanpa perlindungan ditutup segera.
@@ -1149,7 +1581,18 @@ impl EmaRiskStrategy {
 
     fn record_close_effects(&mut self, exit_px: Option<f64>) {
         self.tracked_position = None;
+        let realized_pnl = self.journal.borrow().open_cash;
+        let total_fees = std::mem::take(&mut self.open_pos_fees);
         self.journal.borrow_mut().record_close();
+        if self.db_writer.is_enabled() {
+            self.db_writer.send(DbEvent::PositionClose {
+                symbol: raw_symbol(self.instrument_id),
+                mode: self.mode.clone(),
+                exit_price: exit_px,
+                realized_pnl,
+                total_fees,
+            });
+        }
         let is_stop = std::mem::take(&mut self.last_exit_was_stop);
         let equity_after = exit_px
             .and_then(|px| self.equity(px))
@@ -1195,6 +1638,7 @@ impl EmaRiskStrategy {
             return Ok(());
         }
         self.pending_stop = None;
+        self.cancel_spot_stop_if_active();
         self.clear_stop();
         self.cancel_all_orders(self.instrument_id, None, None, true, None)?;
         if let Some(pos) = self.recovered_position.clone() {
@@ -1245,7 +1689,33 @@ nautilus_strategy!(EmaRiskStrategy, {
             }
         }
         self.notify_order(event.order_side, qty, Some(px), "terisi");
-        if event.order_type == OrderType::StopMarket {
+        self.open_pos_fees += fee;
+        self.record_order_db(
+            event.client_order_id.as_str(),
+            Some(event.venue_order_id.as_str()),
+            side_str(event.order_side),
+            &order_type_str(event.order_type),
+            qty,
+            Some(px),
+            "filled",
+        );
+        if is_buy && self.db_writer.is_enabled() {
+            self.db_writer.send(DbEvent::PositionOpen {
+                symbol: raw_symbol(self.instrument_id),
+                side: "buy".into(),
+                qty,
+                entry_price: px,
+                stop_price: self.pending_stop,
+                fees: fee,
+                mode: self.mode.clone(),
+            });
+        }
+        let is_stop_fill = event.order_type == OrderType::StopMarket
+            || self
+                .stop_state
+                .is_tracking_fill(&event.client_order_id, &event.venue_order_id)
+            || spot_stop::is_spot_stop_link_id(event.client_order_id.as_str());
+        if event.order_side == OrderSide::Sell && is_stop_fill {
             self.journal.borrow_mut().stop_fills += 1;
             self.last_exit_was_stop = true;
             self.clear_stop();
@@ -1315,6 +1785,53 @@ nautilus_strategy!(EmaRiskStrategy, {
             }
             return;
         };
+        if let Some(handle) = self.spot_stop.clone() {
+            let link_id = spot_stop::next_spot_stop_link_id();
+            // Status dan timer disiapkan sebelum kirim agar timeout tetap terjaga bila worker lambat.
+            self.clear_stop();
+            let deadline_ns = self.clock().timestamp_ns().as_u64() + STOP_CONFIRM_TIMEOUT_NS;
+            self.stop_state = StopState::SubmittedSpot {
+                link_id: link_id.clone(),
+                deadline_ns,
+            };
+            let timer = self.clock().set_timer_ns(
+                STOP_CONFIRM_ALERT,
+                DurationNanos::new(STOP_CONFIRM_POLL_NS),
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+            if let Err(e) = timer {
+                self.stop_guard_tripped(&format!("timer konfirmasi gagal dipasang: {e}"));
+                return;
+            }
+            let pos = OpenPositionState {
+                qty: stop_qty,
+                entry_price: px,
+                stop_price: stop,
+                stop_order_id: Some(link_id.clone()),
+            };
+            self.tracked_position = Some(pos.clone());
+            if !self.save_position_state(&pos) {
+                return;
+            }
+            if let Err(e) = handle.place_stop(&link_id, stop_qty, stop) {
+                self.stop_guard_tripped(&format!("gagal mengantrekan: {e}"));
+            } else {
+                self.record_order_db(
+                    &link_id,
+                    None,
+                    "sell",
+                    "stop_market",
+                    stop_qty,
+                    Some(stop),
+                    "submitted",
+                );
+            }
+            return;
+        }
         let order = self.order().stop_market(
             self.instrument_id,
             OrderSide::Sell,
@@ -1370,6 +1887,24 @@ nautilus_strategy!(EmaRiskStrategy, {
     }
 
     fn on_order_accepted(&mut self, event: OrderAccepted) {
+        self.record_order_db(
+            event.client_order_id.as_str(),
+            Some(event.venue_order_id.as_str()),
+            self.cache()
+                .order(&event.client_order_id)
+                .map_or("sell", |o| side_str(o.order_side())),
+            &self
+                .cache()
+                .order(&event.client_order_id)
+                .map_or_else(|| "market".into(), |o| order_type_str(o.order_type())),
+            self.cache()
+                .order(&event.client_order_id)
+                .map_or(0.0, |o| o.quantity().as_f64()),
+            self.cache()
+                .order(&event.client_order_id)
+                .and_then(|o| o.price().or(o.trigger_price()).map(|p| p.as_f64())),
+            "accepted",
+        );
         if self.stop_state.on_accepted(&event.client_order_id) {
             self.clock().cancel_timer(STOP_CONFIRM_ALERT);
             let updated = self.tracked_position.as_mut().map(|pos| {
@@ -1383,10 +1918,12 @@ nautilus_strategy!(EmaRiskStrategy, {
     }
 
     fn on_order_canceled(&mut self, event: &OrderCanceled) {
+        self.record_order_status_only(&event.client_order_id, "canceled");
         self.stop_lost(&event.client_order_id, "dibatalkan");
     }
 
     fn on_order_expired(&mut self, event: OrderExpired) {
+        self.record_order_status_only(&event.client_order_id, "expired");
         self.stop_lost(&event.client_order_id, "kedaluwarsa");
     }
 
@@ -1415,15 +1952,30 @@ nautilus_strategy!(EmaRiskStrategy, {
         });
         if let Some((side, qty, price)) = order {
             self.notify_order(side, qty, price, "terkirim");
+            let ot = self
+                .cache()
+                .order(&event.client_order_id)
+                .map_or_else(|| "market".into(), |o| order_type_str(o.order_type()));
+            self.record_order_db(
+                event.client_order_id.as_str(),
+                None,
+                side_str(side),
+                &ot,
+                qty,
+                price,
+                "submitted",
+            );
         }
     }
 
     fn on_order_rejected(&mut self, event: OrderRejected) {
+        self.record_order_status_only(&event.client_order_id, "rejected");
         self.note_error("order", &format!("ditolak bursa: {}", event.reason));
         self.on_order_failed(event.client_order_id, event.reason.as_str());
     }
 
     fn on_order_denied(&mut self, event: OrderDenied) {
+        self.record_order_status_only(&event.client_order_id, "denied");
         self.note_error("order", &format!("ditolak sebelum kirim: {}", event.reason));
         self.on_order_failed(event.client_order_id, event.reason.as_str());
     }
@@ -1445,6 +1997,9 @@ impl DataActor for EmaRiskStrategy {
         }
         self.subscribe_bars(self.bar_type, None, None);
         if self.kill_poll && self.logic.has_state_file() {
+            if let Some(hb) = self.heartbeat_path.clone() {
+                write_heartbeat(&hb, !self.is_flat(), self.logic.is_killed());
+            }
             self.clock().set_timer_ns(
                 KILL_POLL_ALERT,
                 DurationNanos::new(KILL_POLL_INTERVAL_NS),
@@ -1468,6 +2023,9 @@ impl DataActor for EmaRiskStrategy {
             .collect();
         sorted.sort_by_key(|b| b.ts_event);
         for bar in sorted {
+            if !self.logic.is_seen_bar(bar.ts_event.as_u64()) {
+                self.push_ohlcv(bar);
+            }
             self.logic
                 .warm_up_bar(bar.close.as_f64(), bar.ts_event.as_u64());
         }
@@ -1483,6 +2041,7 @@ impl DataActor for EmaRiskStrategy {
 
     fn on_time_event(&mut self, event: &TimeEvent) -> anyhow::Result<()> {
         if event.name.as_str() == STOP_CONFIRM_ALERT {
+            self.drain_spot_stop_events();
             let in_position = !self.is_flat();
             if !in_position || !self.stop_state.is_submitted() {
                 self.clear_stop();
@@ -1499,10 +2058,12 @@ impl DataActor for EmaRiskStrategy {
     }
 
     fn on_bar(&mut self, bar: &Bar) -> anyhow::Result<()> {
+        self.drain_spot_stop_events();
         // Bar yang sudah masuk lewat warmup historis tidak boleh dihitung dua kali di EMA.
         if self.logic.is_seen_bar(bar.ts_event.as_u64()) {
             return Ok(());
         }
+        self.push_ohlcv(bar);
         let close = bar.close.as_f64();
         let Some(equity) = self.equity(close) else {
             log::warn!("akun belum tersedia; bar dilewati");
@@ -1540,13 +2101,23 @@ impl DataActor for EmaRiskStrategy {
                 self.metrics.order_rejected();
                 log::info!("entry ditolak RiskGuard: {why}");
                 self.journal.borrow_mut().rejections.push(why);
+                self.record_signal_db(bar_ts, close, None, None, false, Some(why));
                 Ok(())
             }
             Action::Enter { qty, stop } => {
                 let Some(q) = round_qty_down(qty, SIZE_PRECISION, MIN_QTY) else {
                     log::info!("ukuran {qty} di bawah minimum; tanpa order");
+                    self.record_signal_db(
+                        bar_ts,
+                        close,
+                        Some(stop),
+                        Some(qty),
+                        false,
+                        Some("ukuran di bawah minimum"),
+                    );
                     return Ok(());
                 };
+                self.record_signal_db(bar_ts, close, Some(stop), Some(q), true, None);
                 self.pending_stop = Some(stop);
                 self.open_entry_equity = Some(net_equity);
                 let order = self.order().market(
@@ -2468,6 +3039,38 @@ mod tests {
             !StopState::None.lost(&oid("S-1"), true),
             "setelah exit/flatten (state None) pembatalan stop bukan alarm"
         );
+    }
+
+    #[test]
+    fn spot_stop_transitions_tracking_and_timeout() {
+        let mut s = StopState::SubmittedSpot {
+            link_id: "BOT-STOP-1".into(),
+            deadline_ns: STOP_CONFIRM_TIMEOUT_NS,
+        };
+        assert!(s.is_submitted());
+        assert!(s.timed_out(STOP_CONFIRM_TIMEOUT_NS, true));
+        assert!(!s.timed_out(STOP_CONFIRM_TIMEOUT_NS - 1, true));
+        assert!(!s.on_spot_confirmed("OTHER", "V-1"));
+        assert!(s.on_spot_confirmed("BOT-STOP-1", "V-1"));
+        assert_eq!(
+            s,
+            StopState::ActiveSpot {
+                link_id: "BOT-STOP-1".into(),
+                venue_order_id: "V-1".into(),
+            }
+        );
+        assert!(!s.timed_out(STOP_CONFIRM_TIMEOUT_NS + 1, true));
+        assert!(s.is_tracking_fill(&oid("OTHER"), &VenueOrderId::from("V-1")));
+        assert!(s.is_tracking_fill(&oid("BOT-STOP-1"), &VenueOrderId::from("OTHER")));
+        assert!(!s.is_tracking_fill(&oid("OTHER"), &VenueOrderId::from("OTHER")));
+        assert!(s.is_tracking_spot("V-1", ""));
+        assert!(s.is_tracking_spot("", "BOT-STOP-1"));
+        assert!(!s.is_tracking_spot("V-2", "OTHER"));
+        assert_eq!(
+            s.spot_ids(),
+            Some((Some("V-1".into()), Some("BOT-STOP-1".into())))
+        );
+        assert!(StopState::None.spot_ids().is_none());
     }
 
     #[test]

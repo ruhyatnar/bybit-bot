@@ -17,10 +17,16 @@ use bot_engine::{Bar, backtest, data};
 
 /// Batas percobaan per sesi, dipaksa di kode (bukan hanya di prompt).
 pub const MAX_TRIALS: u32 = 8;
+/// Batas data latih tetap (3.1): 2025-11-23T00:00:00Z dalam nanodetik.
+/// Menambah lilin baru setelah tanggal ini tidak mengubah data yang terlihat agen.
+pub const TRAIN_CUTOFF_NS: u64 = 1_763_856_000_000_000_000;
+/// Ambang untuk membedakan timestamp epoch nyata dari data sintetis tes unit.
+const REAL_EPOCH_THRESHOLD_NS: u64 = 1_000_000_000_000_000_000;
 
 pub struct Lab {
     cfg: BotConfig,
-    /// Hanya 80% data pertama. Holdout tidak pernah disimpan di sini.
+    /// Hanya bar sebelum batas tanggal 3.1 (atau 80% pertama untuk data sintetis).
+    /// Holdout tidak pernah disimpan di sini.
     bars: Vec<Bar>,
     data_path: String,
     pool: Option<PgPool>,
@@ -37,6 +43,22 @@ fn now_ms() -> i64 {
 /// 80% pertama; 20% terakhir (holdout) dibuang dan tidak pernah sampai ke tool.
 pub fn train_split<T: Clone>(all: &[T]) -> Vec<T> {
     all[..all.len() * 8 / 10].to_vec()
+}
+
+/// Filter bar sebelum `TRAIN_CUTOFF_NS` bila data memakai timestamp epoch nyata (>= 2001).
+/// Untuk data sintetis ber-timestamp kecil, kembali ke `train_split` (80% pertama).
+pub fn train_split_bars(all: &[Bar]) -> Vec<Bar> {
+    let uses_real_epoch = all
+        .last()
+        .is_some_and(|b| b.ts_event.as_u64() >= REAL_EPOCH_THRESHOLD_NS);
+    if uses_real_epoch {
+        all.iter()
+            .filter(|b| b.ts_event.as_u64() < TRAIN_CUTOFF_NS)
+            .cloned()
+            .collect()
+    } else {
+        train_split(all)
+    }
 }
 
 pub fn valid_params(fast: u32, slow: u32) -> bool {
@@ -92,7 +114,7 @@ impl Lab {
         let started = now_ms();
         Self {
             cfg,
-            bars: train_split(all_bars),
+            bars: train_split_bars(all_bars),
             data_path,
             pool,
             session_id: format!("{started:x}-{:x}", std::process::id()),
@@ -280,8 +302,36 @@ mod tests {
         assert_eq!(train.len(), 80);
         assert_eq!(train.last(), Some(&79));
         let (lab, n) = lab(None);
-        assert_eq!(lab.bar_count(), n * 8 / 10);
-        assert!(lab.bar_count() < n);
+        // Data sintetis bertanggal 2024-01-01 seluruhnya sebelum batas tetap 2025-11-23 UTC.
+        assert_eq!(lab.bar_count(), n);
+        assert!(
+            lab.bars
+                .iter()
+                .all(|b| b.ts_event.as_u64() < TRAIN_CUTOFF_NS)
+        );
+    }
+
+    #[test]
+    fn fixed_date_cutoff_ignores_appended_bars() {
+        let cfg = BotConfig::from_toml_str(EXAMPLE).unwrap();
+        let bt = data::bar_type(data::instrument_id(&cfg.symbol));
+        let before_ms = (TRAIN_CUTOFF_NS / 1_000_000) - 3_600_000 * 3;
+        let mut csv = String::from("ts,open,high,low,close,volume\n");
+        for i in 0..5u64 {
+            let ts = before_ms + i * 3_600_000;
+            csv.push_str(&format!("{ts},100,101,99,100,1\n"));
+        }
+        let base_bars = data::parse_csv(&csv, bt).unwrap();
+        let mut extended_csv = csv.clone();
+        for i in 5..10u64 {
+            let ts = before_ms + i * 3_600_000;
+            extended_csv.push_str(&format!("{ts},100,101,99,100,1\n"));
+        }
+        let extended_bars = data::parse_csv(&extended_csv, bt).unwrap();
+        let a = train_split_bars(&base_bars);
+        let b = train_split_bars(&extended_bars);
+        assert_eq!(a.len(), 2);
+        assert_eq!(a, b);
     }
 
     #[test]

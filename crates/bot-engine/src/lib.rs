@@ -2,8 +2,12 @@
 
 pub mod backtest;
 pub mod data;
+pub mod db_writer;
+pub mod ipv4_proxy;
 pub mod metrics;
+pub mod order_audit;
 pub mod reconcile;
+pub mod spot_stop;
 pub mod strategy;
 
 use bot_core::position_state::OpenPositionState;

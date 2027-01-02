@@ -524,3 +524,27 @@ def test_main_sell_tax_cli_zero_and_boundary(tmp_path: Path, capsys: pytest.Capt
     assert "pajak jual=5.00%" in stdout_max
     meta_max = json.loads((tmp_path / "max.onnx.meta.json").read_text(encoding="utf-8"))
     assert meta_max["sell_tax"] == 0.05
+
+
+def test_split_raw_by_cutoff_ignores_appended_rows():
+    start = t.TRAIN_CUTOFF_MS - 10 * 3_600_000
+    base = pl.DataFrame({
+        "ts": [start + i * 3_600_000 for i in range(15)],
+        "open": [100.0] * 15,
+        "high": [101.0] * 15,
+        "low": [99.0] * 15,
+        "close": [100.0] * 15,
+        "volume": [1.0] * 15,
+    })
+    extended = pl.DataFrame({
+        "ts": [start + i * 3_600_000 for i in range(40)],
+        "open": [100.0] * 40,
+        "high": [101.0] * 40,
+        "low": [99.0] * 40,
+        "close": [100.0] * 40,
+        "volume": [1.0] * 40,
+    })
+    in_a, idx_a = t.split_raw_by_cutoff(base)
+    in_b, idx_b = t.split_raw_by_cutoff(extended)
+    assert idx_a == 10 and idx_b == 10
+    assert in_a.equals(in_b)

@@ -20,21 +20,22 @@ use nautilus_bybit::{
         urls::bybit_http_base_url,
     },
     http::{
-        client::BybitHttpClient, error::BybitSubmitOrderError, models::BybitOrder,
-        query::BybitTickersParamsBuilder, query::BybitWalletBalanceParams,
+        client::BybitHttpClient, models::BybitOrder, query::BybitTickersParamsBuilder,
+        query::BybitWalletBalanceParams,
     },
 };
 use nautilus_model::{
     enums::{OrderSide, OrderType},
     identifiers::{AccountId, ClientOrderId, InstrumentId, VenueOrderId},
     instruments::Instrument,
-    types::{Price, Quantity},
+    types::Quantity,
 };
 use rust_decimal::prelude::ToPrimitive;
 
 use crate::{
     StartupPosition,
     data::{self, SIZE_PRECISION},
+    spot_stop,
     strategy::round_qty_down,
 };
 
@@ -156,11 +157,6 @@ fn other_active_sell_ids(orders: &[BybitOrder], open_stops: &[ExchangeStop]) -> 
         }
     }
     out
-}
-
-fn round_price(price: f64, precision: u8) -> f64 {
-    let scale = 10_f64.powi(i32::from(precision));
-    (price * scale).round() / scale
 }
 
 fn next_client_order_id(prefix: &str) -> ClientOrderId {
@@ -485,58 +481,20 @@ impl ExchangeReconciler for BybitReconciler {
         trigger_price: f64,
         price_precision: u8,
     ) -> anyhow::Result<String> {
-        if !(qty.is_finite() && qty >= MIN_QTY) {
-            bail!("qty stop tidak valid: {qty}");
-        }
-        if !(trigger_price.is_finite() && trigger_price > 0.0) {
-            bail!("trigger_price stop tidak valid: {trigger_price}");
-        }
         let id = next_client_order_id(RECONCILE_STOP_PREFIX);
-        let rounded_trigger = round_price(trigger_price, price_precision);
-        let res = self
-            .client
-            .submit_order(
-                self.account,
-                BybitProductType::Spot,
-                self.instrument_id,
-                id,
-                OrderSide::Sell,
-                OrderType::StopMarket,
-                Quantity::new(qty, SIZE_PRECISION),
-                None,
-                None,
-                Some(Price::new(rounded_trigger, price_precision)),
-                None,
-                false,
-                false,
-                false,
-                None,
-                None,
-                None,
-                None,
-                None,
-            )
-            .await;
-        match res {
-            Ok(_) => Ok(id.to_string()),
-            Err(e) => {
-                // Galat NotSent/Rejected pasti tidak diterima bursa; untuk PostSubmitLookup atau
-                // galat ambigu lainnya, order kondisional bisa tetap aktif sehingga harus dicek.
-                if matches!(
-                    e.downcast_ref::<BybitSubmitOrderError>(),
-                    Some(
-                        BybitSubmitOrderError::NotSent { .. }
-                            | BybitSubmitOrderError::Rejected { .. }
-                    )
-                ) {
-                    return Err(e);
-                }
-                log::warn!(
-                    "submit_order StopMarket ({id}) mengembalikan galat ambigu: {e:#}; lanjut verifikasi order terbuka"
-                );
-                Ok(id.to_string())
-            }
-        }
+        let link_id = id.to_string();
+        // `nautilus-bybit` 0.71.0 tidak mengisi `orderFilter` sehingga stop spot dieksekusi
+        // sebagai market sell biasa; gunakan `spot_stop::place_stop_sell` (`orderFilter=StopOrder`).
+        let _venue_id = spot_stop::place_stop_sell(
+            &self.client,
+            &self.symbol,
+            &link_id,
+            qty,
+            trigger_price,
+            price_precision,
+        )
+        .await?;
+        Ok(link_id)
     }
 
     async fn verify_stop_active(
@@ -608,18 +566,20 @@ impl ExchangeReconciler for BybitReconciler {
     }
 }
 
-/// Rekonsiliasi posisi terbuka terhadap Bybit Spot REST sebelum `LiveNode::run()`.
-/// Kredensial hanya dibaca dari variabel lingkungan sesuai `env` (tidak membaca `.env`).
-pub async fn reconcile_on_startup(
+/// Hasil rekonsiliasi startup sekaligus klien HTTP Bybit yang sudah memuat cache instrumen.
+pub struct StartupReconcile {
+    pub position: StartupPosition,
+    pub client: BybitHttpClient,
+    pub base: String,
+    pub price_precision: u8,
+}
+
+/// Buat `BybitHttpClient` terautentikasi (dari env) dengan cache instrumen spot untuk `symbol`.
+pub async fn build_spot_client(
     env: BybitEnvironment,
     symbol: &str,
-    state_path: &Path,
-    stop_loss_pct: f64,
-) -> anyhow::Result<StartupPosition> {
-    let pos_path = position_state::companion_path(state_path);
-    // Gagal tertutup lebih dulu bila file posisi rusak atau tidak aman sebelum akses jaringan.
-    let _ = OpenPositionState::load(&pos_path).map_err(|e| anyhow::anyhow!("{e}"))?;
-
+    proxy_url: Option<String>,
+) -> anyhow::Result<(BybitHttpClient, String, u8)> {
     let pair = data::spot_instrument(symbol)?;
     let instrument_id = pair.id();
     let base = pair.base_currency.code.to_string();
@@ -636,7 +596,7 @@ pub async fn reconcile_on_startup(
         500,
         5_000,
         5_000,
-        None,
+        proxy_url,
     )?;
     if client.credential().is_none() {
         let (key_var, secret_var) = credential_env_vars(env);
@@ -651,6 +611,24 @@ pub async fn reconcile_on_startup(
         .find(|i| i.id() == instrument_id)
         .with_context(|| format!("instrumen spot {instrument_id} tidak ditemukan di Bybit"))?
         .price_precision();
+    Ok((client, base, price_precision))
+}
+
+/// Rekonsiliasi posisi terbuka terhadap Bybit Spot REST sebelum `LiveNode::run()`.
+/// Kredensial hanya dibaca dari variabel lingkungan sesuai `env` (tidak membaca `.env`).
+pub async fn reconcile_on_startup(
+    env: BybitEnvironment,
+    symbol: &str,
+    state_path: &Path,
+    stop_loss_pct: f64,
+    proxy_url: Option<String>,
+) -> anyhow::Result<StartupReconcile> {
+    let pos_path = position_state::companion_path(state_path);
+    // Gagal tertutup lebih dulu bila file posisi rusak atau tidak aman sebelum akses jaringan.
+    let _ = OpenPositionState::load(&pos_path).map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    let instrument_id = data::spot_instrument(symbol)?.id();
+    let (client, base, price_precision) = build_spot_client(env, symbol, proxy_url).await?;
 
     let reconciler = BybitReconciler {
         client,
@@ -660,7 +638,14 @@ pub async fn reconcile_on_startup(
         base,
         price_precision,
     };
-    reconcile_with_exchange(&reconciler, &pos_path, stop_loss_pct, VERIFY_STOP_TIMEOUT).await
+    let position =
+        reconcile_with_exchange(&reconciler, &pos_path, stop_loss_pct, VERIFY_STOP_TIMEOUT).await?;
+    Ok(StartupReconcile {
+        position,
+        client: reconciler.client,
+        base: reconciler.base,
+        price_precision: reconciler.price_precision,
+    })
 }
 
 #[cfg(test)]

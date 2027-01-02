@@ -23,6 +23,9 @@ MAX_SELL_TAX = 0.05
 HORIZON = 4           # prediksi arah 4 lilin ke depan
 EMBARGO = HORIZON     # jeda minimal >= HORIZON agar label latih tidak bocor ke uji
 HOLDOUT_FRACTION = 0.2
+# Batas data latih tetap (3.1): 2025-11-23T00:00:00Z dalam milidetik.
+TRAIN_CUTOFF_MS = 1_763_856_000_000
+REAL_EPOCH_THRESHOLD_MS = 1_000_000_000_000
 THRESHOLD = 0.55
 DEFAULT_THRESHOLD_MODE = "auto"
 INTERNAL_FOLDS = 3
@@ -126,6 +129,19 @@ def features(
         .with_columns((pl.col("fwd_ret") > round_trip_cost).cast(pl.Int8).alias("label"))
         .drop_nulls(subset=[*cols, "fwd_ret", "label"])
     )
+
+
+def split_raw_by_cutoff(raw: pl.DataFrame, cutoff_ms: int = TRAIN_CUTOFF_MS) -> tuple[pl.DataFrame, int]:
+    """Pisahkan data mentah pada batas tanggal tetap (ms UTC) agar lilin baru tidak menggeser split."""
+    if raw.height == 0:
+        raise ValueError("data kosong")
+    in_sample = raw.filter(pl.col("ts") < cutoff_ms)
+    split_idx = in_sample.height
+    if split_idx <= 0 or split_idx >= raw.height:
+        raise ValueError(
+            f"cutoff_ms {cutoff_ms} tidak membagi data ({split_idx}/{raw.height} baris sebelum batas)"
+        )
+    return in_sample, split_idx
 
 
 def split_raw_holdout(raw: pl.DataFrame, holdout_fraction: float = HOLDOUT_FRACTION) -> tuple[pl.DataFrame, int]:
@@ -785,6 +801,12 @@ def main(argv: list[str] | None = None) -> None:
         default=SELL_TAX,
         help=f"pajak jual kripto (PPh 22) finite di [0.0, {MAX_SELL_TAX}], default {SELL_TAX}",
     )
+    ap.add_argument(
+        "--cutoff-ms",
+        type=int,
+        default=None,
+        help=f"batas tanggal tetap ms UTC (default otomatis {TRAIN_CUTOFF_MS} untuk data nyata)",
+    )
     ap.add_argument("--eval-holdout", action="store_true")
     a = ap.parse_args(argv)
 
@@ -795,12 +817,21 @@ def main(argv: list[str] | None = None) -> None:
     t0 = time.perf_counter()
 
     raw = pl.read_csv(a.csv) if a.csv else synthetic()
-    raw_in, split_idx = split_raw_holdout(raw, HOLDOUT_FRACTION)
+    uses_real_epoch = raw.height > 0 and int(raw["ts"].max()) >= REAL_EPOCH_THRESHOLD_MS
+    if a.cutoff_ms is not None:
+        raw_in, split_idx = split_raw_by_cutoff(raw, a.cutoff_ms)
+        split_label = f"in-sample (< {a.cutoff_ms})"
+    elif uses_real_epoch:
+        raw_in, split_idx = split_raw_by_cutoff(raw, TRAIN_CUTOFF_MS)
+        split_label = "in-sample (< 2025-11-23T00:00Z)"
+    else:
+        raw_in, split_idx = split_raw_holdout(raw, HOLDOUT_FRACTION)
+        split_label = "in-sample 80%"
     df_in = features(raw_in, feature_cols=feature_cols, fee=FEE, sell_tax=sell_tax)
 
     print(
-        f"data: {raw.height} bar | in-sample 80%: {raw_in.height} bar ({df_in.height} sampel berfitur) | "
-        f"holdout 20%: {raw.height - split_idx} bar | fee={FEE:.4f}/order | sell_tax={sell_tax:.4f} | "
+        f"data: {raw.height} bar | {split_label}: {raw_in.height} bar ({df_in.height} sampel berfitur) | "
+        f"holdout: {raw.height - split_idx} bar | fee={FEE:.4f}/order | sell_tax={sell_tax:.4f} | "
         f"round_trip={2 * FEE + sell_tax:.4f} | horizon={HORIZON} | "
         f"embargo={EMBARGO} | fitur={a.feature_set} ({len(feature_cols)}) | threshold={thr_spec}"
     )

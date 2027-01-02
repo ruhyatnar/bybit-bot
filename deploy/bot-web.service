@@ -1,0 +1,19 @@
+[Unit]
+Description=Bybit Bot Web Dashboard (axum + Leptos WASM)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/bybit-bot
+EnvironmentFile=/opt/bybit-bot/.env
+ExecStart=/opt/bybit-bot/target/release/bot-web /opt/bybit-bot/config/bot.toml
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/bybit-bot/state
+
+[Install]
+WantedBy=multi-user.target

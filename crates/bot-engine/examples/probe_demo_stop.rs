@@ -22,6 +22,7 @@ use bot_core::{
 };
 use bot_engine::{
     data::{self, SIZE_PRECISION},
+    spot_stop,
     strategy::{net_fill_qty, round_qty_down, stop_price},
 };
 use nautilus_bybit::{
@@ -381,31 +382,46 @@ impl Ctx {
         reduce_only: bool,
     ) -> (ClientOrderId, anyhow::Result<()>) {
         let id = ClientOrderId::from(format!("PROBE-STOP-{}", now_ms()).as_str());
-        let res = self
-            .client
-            .submit_order(
-                self.account,
-                BybitProductType::Spot,
-                self.instrument_id,
-                id,
-                OrderSide::Sell,
-                OrderType::StopMarket,
-                Quantity::new(qty, SIZE_PRECISION),
-                None,
-                None,
-                Some(Price::new(trigger, self.price_precision)),
-                None,
-                reduce_only,
-                false,
-                false,
-                None,
-                None,
-                None,
-                None,
-                None,
-            )
-            .await
-            .map(|_| ());
+        if reduce_only {
+            let res = self
+                .client
+                .submit_order(
+                    self.account,
+                    BybitProductType::Spot,
+                    self.instrument_id,
+                    id,
+                    OrderSide::Sell,
+                    OrderType::StopMarket,
+                    Quantity::new(qty, SIZE_PRECISION),
+                    None,
+                    None,
+                    Some(Price::new(trigger, self.price_precision)),
+                    None,
+                    true,
+                    false,
+                    false,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .map(|_| ());
+            return (id, res);
+        }
+        // Gunakan jalur spot_stop (`orderFilter: "StopOrder"`) agar Bybit tidak mengeksekusi
+        // order kondisional sebagai market sell biasa (bug nautilus-bybit 0.71.0).
+        let res = spot_stop::place_stop_sell(
+            &self.client,
+            &self.symbol,
+            id.as_str(),
+            qty,
+            trigger,
+            self.price_precision,
+        )
+        .await
+        .map(|_| ());
         (id, res)
     }
 

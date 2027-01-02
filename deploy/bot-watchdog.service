@@ -1,0 +1,19 @@
+[Unit]
+Description=Bybit Bot Heartbeat Watchdog
+After=network-online.target bot-engine.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/bybit-bot
+EnvironmentFile=/opt/bybit-bot/.env
+ExecStart=/opt/bybit-bot/target/release/bot-watchdog /opt/bybit-bot/state/heartbeat.txt
+Restart=always
+RestartSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+
+[Install]
+WantedBy=multi-user.target

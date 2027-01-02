@@ -1097,6 +1097,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bot-core",
+ "bot-db",
  "bot-notify",
  "log",
  "nautilus-backtest",
@@ -1109,6 +1110,7 @@ dependencies = [
  "nautilus-model",
  "nautilus-trading",
  "rust_decimal",
+ "serde_json",
  "tokio",
 ]
 

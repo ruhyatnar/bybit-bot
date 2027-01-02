@@ -141,8 +141,15 @@ pub fn compute_v2(
     let lv_std = rolling_std(&log_vol, 24);
 
     let delta: Vec<f64> = (0..n).map(|i| close[i] - prev_c(i)).collect();
-    let gain: Vec<f64> = delta.iter().map(|d| d.max(0.0)).collect();
-    let loss: Vec<f64> = delta.iter().map(|d| (-d).max(0.0)).collect();
+    // Jaga NaN di bar 0 agar ewm mulai di bar 1, sama dengan Polars `clip(lower_bound=0.0)`.
+    let gain: Vec<f64> = delta
+        .iter()
+        .map(|&d| if d.is_nan() { f64::NAN } else { d.max(0.0) })
+        .collect();
+    let loss: Vec<f64> = delta
+        .iter()
+        .map(|&d| if d.is_nan() { f64::NAN } else { (-d).max(0.0) })
+        .collect();
     let avg_gain = ewm(&gain, 1.0 / 14.0);
     let avg_loss = ewm(&loss, 1.0 / 14.0);
 
@@ -286,6 +293,28 @@ mod tests {
         assert_eq!(r[col("rsi_14")], 0.5);
         assert_eq!(r[col("ret_4_z")], 0.0);
         assert!(is_ready(r));
+    }
+
+    #[test]
+    fn rsi_14_seeds_at_bar_1_matching_polars() {
+        // Kenaikan konstan +1 per bar: avg_gain selalu 1.0 dan avg_loss selalu 0.0 sejak bar 1.
+        let n = 80;
+        let c: Vec<f64> = (0..n).map(|i| 100.0 + i as f64).collect();
+        let v = vec![1.0; n];
+        let rows = compute_v2(&c, &c, &c, &c, &v);
+        assert_eq!(rows[72][col("rsi_14")], 1.0);
+        // Naik +10 di bar 1 lalu turun -1 di bar 2..72 (meniru seed bar 1 Polars, bukan 0.0 bar 0).
+        let mut c2: Vec<f64> = vec![100.0];
+        c2.push(110.0);
+        for i in 2..n {
+            c2.push(c2[i - 1] - 1.0);
+        }
+        let rows2 = compute_v2(&c2, &c2, &c2, &c2, &v);
+        let decay = 13.0_f64 / 14.0;
+        let avg_gain_72 = 10.0 * decay.powi(71);
+        let avg_loss_72 = 1.0 - decay.powi(71);
+        let expected = avg_gain_72 / (avg_gain_72 + avg_loss_72);
+        assert_close(rows2[72][col("rsi_14")], expected);
     }
 
     #[test]

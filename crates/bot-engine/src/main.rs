@@ -14,8 +14,10 @@ use std::{cell::RefCell, path::Path, rc::Rc, sync::Arc, time::Duration};
 use bot_core::config::{BotConfig, Mode};
 use bot_engine::{
     StartupPosition, backtest, data,
+    db_writer::DbWriter,
+    ipv4_proxy,
     metrics::{self, Metrics},
-    reconcile,
+    order_audit, reconcile, spot_stop,
     strategy::{EmaRiskStrategy, Journal},
 };
 use bot_notify::{Event, Notifier};
@@ -25,6 +27,7 @@ use nautilus_bybit::{
     factories::{BybitDataClientFactory, BybitExecutionClientFactory},
 };
 use nautilus_common::enums::Environment;
+use nautilus_core::string::secret::SecretString;
 use nautilus_live::{config::LiveExecutionEngineConfig, node::LiveNode};
 use nautilus_model::{
     identifiers::{AccountId, TraderId},
@@ -70,27 +73,41 @@ async fn main() -> anyhow::Result<()> {
     let env = bybit_environment(mode)?;
     eprintln!("bot-engine: mode {mode:?}, simbol {}", cfg.symbol);
 
+    let proxy_url = ipv4_proxy::spawn_from_env().await?;
+
     // 2A.2: cocokkan saldo & stop order di bursa sebelum LiveNode berjalan.
-    let startup_position = reconcile::reconcile_on_startup(
+    let reconciled = reconcile::reconcile_on_startup(
         env,
         &cfg.symbol,
         Path::new(&cfg.strategy.state_path),
         cfg.strategy.stop_loss_pct,
+        proxy_url.clone(),
     )
     .await?;
+    let startup_position = reconciled.position;
     eprintln!("bot-engine: rekonsiliasi startup selesai: {startup_position:?}");
 
     let instrument = data::spot_instrument(&cfg.symbol)?;
     let instrument_id = instrument.id();
+    let spot_stop_handle = spot_stop::spawn_spot_stop_worker(
+        reconciled.client,
+        AccountId::from("BYBIT-001"),
+        instrument_id,
+        cfg.symbol.clone(),
+        reconciled.base,
+        reconciled.price_precision,
+    );
     let data_config = BybitDataClientConfig {
         environment: env,
         product_types: vec![BybitProductType::Spot],
+        proxy_url: proxy_url.clone().map(SecretString::from),
         ..Default::default()
     };
     let exec_config = BybitExecutionClientConfig {
         environment: env,
         product_types: vec![BybitProductType::Spot],
         account_id: Some(AccountId::from("BYBIT-001")),
+        proxy_url: proxy_url.clone().map(SecretString::from),
         ..Default::default()
     };
 
@@ -115,6 +132,32 @@ async fn main() -> anyhow::Result<()> {
     metrics::spawn_from_env(metrics.clone()).await;
     let notifier = Notifier::from_env();
     notifier.spawn_heartbeat(HEARTBEAT);
+    // 2B.1 & 2B.2: DB opsional dan non-blocking; tanpa DATABASE_URL engine tetap jalan normal.
+    let db_writer = match bot_db::pool_from_env() {
+        Some(pool) => {
+            match reconcile::build_spot_client(env, &cfg.symbol, proxy_url).await {
+                Ok((audit_client, _, _)) => {
+                    order_audit::spawn_order_audit(
+                        audit_client,
+                        AccountId::from("BYBIT-001"),
+                        instrument_id,
+                        pool.clone(),
+                        notifier.clone(),
+                    );
+                }
+                Err(e) => {
+                    log::warn!("pemeriksa order (2B.2) nonaktif: gagal membuat klien HTTP: {e:#}")
+                }
+            }
+            DbWriter::from_pool(pool)
+        }
+        None => DbWriter::disabled(),
+    };
+    let heartbeat_path = Path::new(&cfg.strategy.state_path)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .join("heartbeat.txt");
     if let StartupPosition::Blocked(reason) = &startup_position {
         notifier.send(Event::Error {
             context: "rekonsiliasi startup".into(),
@@ -132,10 +175,13 @@ async fn main() -> anyhow::Result<()> {
         Rc::new(RefCell::new(Journal::default())),
     )
     .with_state_file(&cfg.strategy.state_path)
+    .with_heartbeat_file(heartbeat_path)
     .with_bot_capital(cfg.strategy.bot_capital)
     .with_historical_warmup(true)
     .with_kill_poll(true)
     .with_startup_position(startup_position)
+    .with_spot_stop(spot_stop_handle)
+    .with_db_writer(db_writer)
     .with_observability(metrics, notifier, mode.as_str());
     node.add_strategy(strategy)?;
     node.run().await?;

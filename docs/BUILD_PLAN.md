@@ -197,7 +197,7 @@ Frontend Leptos CSR sudah selesai (lilin dari CSV); pemindahan histori lilin ke 
 Kerjakan berurutan. Semua butir masuk baris "Berisiko" di `AGENTS.md`: tes yang gagal lebih dulu, suite penuh, lalu
 `risk-judge`. Uji di Bybit hanya memakai mode `demo`.
 
-- [ ] **2A.1 Buktikan stop-loss tergantung di bursa.**
+- [x] **2A.1 Buktikan stop-loss tergantung di bursa.**
   - Mengapa: `on_order_filled` mengirim `stop_market` dengan `reduce_only`. Adapter mengirim `triggerPrice` tanpa
     `orderFilter`. Dokumentasi Bybit menyebut nilai bawaannya untuk spot adalah `Order` (order biasa), tetapi juga
     menyebut order dengan `triggerPrice` otomatis menjadi order kondisional; `reduceOnly` tidak berlaku untuk spot.
@@ -220,14 +220,21 @@ Kerjakan berurutan. Semua butir masuk baris "Berisiko" di `AGENTS.md`: tes yang 
       `Order`, bukan `StopOrder`). Pencarian setelah submit bisa kosong untuk order kondisional spot (dicatat
       sebagai peringatan menunggu rekonsiliasi), sedangkan stream WS privat dan `order_filters(Spot)` (`None` dan
       `Some(StopOrder)`) melihatnya.
-  - Persiapan kode (31 Des 2026, belum dicentang, menunggu uji demo oleh pemilik): penjaga konfirmasi stop
-    10 detik (timer 1 detik hingga deadline, pengaman flatten ganda untuk stop lama, dan deteksi
-    cancel/expire di luar rencana) di `crates/bot-engine/src/strategy.rs` beserta tes integrasi
-    `crates/bot-engine/tests/stop_guard.rs` (6 tes lulus) dan alat uji demo
-    `crates/bot-engine/examples/probe_demo_stop.rs` (9 tes lulus; bawaan `--dry-run`, menolak mode selain
-    `demo`, mengambil `tickSize` instrumen asli dari Bybit Demo). Kotak 2A.1 tetap `[ ]` sampai pemilik
-    menjalankan probe di Bybit Demo dan (a), (b), (c) terbukti.
-- [ ] **2A.2 Kenali dan lindungi posisi setelah restart.**
+  - Terbukti di Bybit Demo (2 Jan 2027): `nautilus-bybit` 0.71.0 tidak mengisi `orderFilter`, sehingga stop spot
+    semula dieksekusi langsung sebagai market sell (`PROBE-STOP-1798877621455` terisi di `46946` di atas trigger
+    `46003.70`). Diperbaiki dengan modul `crates/bot-engine/src/spot_stop.rs` yang mengirim `orderFilter: "StopOrder"`
+    lewat `BybitHttpClient::place_order` dan memverifikasi lewat `/v5/order/realtime?orderFilter=StopOrder` (dipakai
+    `probe_demo_stop`, `reconcile.rs`, dan `strategy.rs`). Bukti live Demo:
+    - (a) `probe_demo_stop --execute --max-usdt 20`: `filter=StopOrder id=2383555086149487872` berstatus
+      `Untriggered`, `stopType=Stop`, `qty=0.000425`, `trigger=45943.1`, `reduceOnly=false`, lalu dibersihkan bersih.
+    - (b) `P2A1B-STOP-1798878123814` (`triggerPrice=46931.8`, `qty=0.000500`) tanpa proses bot berjalan terpicu
+      dan terisi penuh (`avgPrice=46930.8`, saldo BTC turun dari `0.00050042` ke `0.00000042`). Saat terisi, Bybit
+      melaporkan `orderType="Market"` dengan `stopOrderType="Stop"`; `strategy.rs` memeriksa `is_tracking_fill` dan
+      `is_spot_stop_link_id` agar tetap dihitung sebagai stop fill.
+    - (c) Terbukti offline di `tests/stop_guard.rs` dan `spot_stop.rs`, serta diamati di Demo saat run awal tanpa
+      `orderFilter` memicu penutupan darurat 10 detik.
+    - Catatan live (Fase 4): mainnet memakai WebSocket; 2A.1 tetap wajib diuji ulang di live dengan ukuran minimum.
+- [x] **2A.2 Kenali dan lindungi posisi setelah restart.**
   - Mengapa: adapter tidak melaporkan posisi spot saat start. Di demo riwayat order juga selalu ditandai tidak
     lengkap, sehingga fill lama hanya memperbarui order dan tidak membentuk posisi. Bot lalu menganggap dirinya
     kosong: kill switch dan sinyal keluar tidak menjual BTC yang dipegang, dan `RiskGuard` bisa mengizinkan
@@ -240,13 +247,14 @@ Kerjakan berurutan. Semua butir masuk baris "Berisiko" di `AGENTS.md`: tes yang 
   - Lulus bila: tes untuk tiga keadaan (posisi dengan stop, posisi tanpa stop, stop terisi saat bot mati); lalu di
     demo proses dimatikan paksa saat memegang posisi, dan setelah start bot mengenali posisi itu, hanya ada satu
     stop aktif, kill switch bisa menjualnya, dan tidak ada pembelian kedua.
-  - Status (31 Des 2026, kode & tes selesai, menunggu uji demo oleh pemilik): `crates/bot-core/src/position_state.rs`
-    (persistensi atomik `position_state.toml` + `reconcile_startup`), `crates/bot-engine/src/reconcile.rs`
-    (`BybitReconciler` untuk `Order` + `StopOrder` dan eksekutor rekonsiliasi offline dengan tes unit semua 6 cabang
-    `ReconcileAction`), wiring startup di `crates/bot-engine/src/main.rs` (demo/live saja), serta dukungan
-    `StartupPosition` dan pengaman *synthetic short* di `crates/bot-engine/src/strategy.rs` +
-    `crates/bot-engine/tests/phase2a_guards.rs` (termasuk tes trade lanjutan pasca-pulihan dan kill switch tanpa
-    buyback). Kotak 2A.2 tetap `[ ]` sampai uji matikan paksa di Bybit Demo dilakukan pemilik.
+  - Terbukti (2 Jan 2027, offline + live Bybit Demo): temuan live pertama menemukan pada posisi kecil (~`0.00049992`
+    BTC dengan debu sub-lot), gap `< min_qty` (`0.00000092` BTC) melampaui `STOP_QTY_TOLERANCE` 0,1% sehingga stop
+    diganti saat restart; diperbaiki di `crates/bot-core/src/position_state.rs::stop_is_valid` beserta tes unit.
+    Uji ulang live Demo lulus: Start #1 (posisi tanpa stop) memasang `2383558235711081728`; `kill -9` menyisakan
+    1 stop aktif; Start #2 mempertahankan stop ID yang sama (`1 2383558235711081728`) tanpa duplikat dan tanpa
+    pembelian kedua. Cabang stop terisi saat mati teruji offline di `position_state.rs` dan `reconcile.rs`.
+    Catatan tambahan: di Bybit Spot, `POST /v5/order/cancel-all` tanpa `orderFilter=StopOrder` tidak membatalkan
+    stop kondisional; `strategy.rs::flatten()` membatalkan eksplisit lewat `spot_stop.cancel_stop`.
 - [x] **2A.3 Isi EMA dari lilin historis saat start.**
   - Mengapa: EMA 50 dimulai dari kosong, jadi setelah setiap restart tidak ada sinyal masuk maupun keluar selama
     sekitar 50 jam. Versi Python memuat `ema_slow * 4` lilin.
@@ -255,7 +263,7 @@ Kerjakan berurutan. Semua butir masuk baris "Berisiko" di `AGENTS.md`: tes yang 
     di bawah 0,01%), dan bar historis tidak pernah menghasilkan order.
   - Terbukti (31 Des 2026): `with_historical_warmup(true)` di `main.rs`, `warm_up_bar`/`is_seen_bar` di
     `strategy.rs`, dan tes integrasi `crates/bot-engine/tests/warmup_and_kill_timer.rs`.
-- [ ] **2A.4 Kill switch bekerja dalam hitungan detik.**
+- [x] **2A.4 Kill switch bekerja dalam hitungan detik.**
   - Mengapa: `killed` di file state hanya dibaca di `on_bar`, jadi posisi bisa menunggu sampai 1 jam. Sebelum bar
     pertama file state belum ada, sehingga `/api/kill` membalas `409`. Penjualan yang gagal 3 kali juga baru
     dicoba lagi di bar berikutnya. Di Python, tiga posisi demo tertutup dalam sekitar 10 detik.
@@ -264,10 +272,11 @@ Kerjakan berurutan. Semua butir masuk baris "Berisiko" di `AGENTS.md`: tes yang 
   - Lulus bila: tes tanpa bar baru membuktikan posisi ditutup dan order dibatalkan tepat sekali; penjualan gagal
     dicoba lagi lewat timer sampai posisi nol; kill sebelum bar pertama diterima dan mencegah entry; di demo posisi
     tertutup paling lama 15 detik setelah tombol ditekan.
-  - Status (31 Des 2026, kode & tes selesai, menunggu uji demo oleh pemilik): timer 5 detik `KILL_POLL_ALERT` dan
-    retry tutup posisi gagal di `strategy.rs`, kill sebelum bar pertama (`start_equity = 0.0, killed = true`) di
-    `bot-web/src/state_file.rs` + `bot-web-ui`, teruji di `crates/bot-engine/tests/warmup_and_kill_timer.rs` dan
-    `crates/bot-web/tests/integration.rs`. Kotak 2A.4 tetap `[ ]` sampai bukti <= 15 detik di Bybit Demo.
+  - Terbukti (2 Jan 2027, offline + live Bybit Demo): dengan `BOT_FORCE_IPV4=true` (`crates/bot-engine/src/ipv4_proxy.rs`,
+    proxy HTTP `CONNECT` loopback khusus `*.bybit.com:443` karena DNS lokal mengembalikan IPv6 NAT64 `64:ff9b::...`
+    yang timeout pada `stream-demo.bybit.com`), `LiveNode` terhubung penuh (data + exec WS). Saat `killed = true`
+    ditulis sebelum bar pertama ketika memegang posisi pulihan + stop `2383558235711081728`, stop dibatalkan dan
+    posisi ditutup penuh dalam **6 detik** (`kill+6s btc=0.00000092 stops=0`).
 - [x] **2A.5 Batas rugi harian bertahan saat restart.**
   - Mengapa: `RiskState` tidak menyimpan ekuitas awal hari, dan `RiskGuard::restore` memakai ekuitas saat itu.
     Setiap restart memberi jatah rugi 2% yang baru.
@@ -357,12 +366,23 @@ Kerjakan berurutan. Semua butir masuk baris "Berisiko" di `AGENTS.md`: tes yang 
     pengamatan; tidak ada keputusan yang membacanya.
   - Lulus bila: setiap sinyal masuk menghasilkan tepat satu baris, termasuk yang ditolak; DB mati tidak menunda atau
     mengubah order; jumlah order di DB sama dengan riwayat order di Bybit.
-- [ ] **2B.2 Pemeriksa order yang tidak dikenal bot.** Tiap 5 menit, bandingkan order 24 jam terakhir di bursa dengan
+  - Status kode & live (2 Jan 2027): migrasi `20270102120000_signals.sql` sudah dijalankan pada DB `bot`
+    dan `bot_test` (7 tabel aktif). `bot-db` (`upsert_order` anti-regresi status terminal, `open_position`,
+    `close_latest_position`, `insert_signal` anti-duplikat `(symbol, mode, bar_ts)`, `list_signals`,
+    `known_order_ids` memakai `updated_at` + order non-terminal), `db_writer.rs` non-blocking, dan hook di
+    `strategy.rs` + `main.rs` terverifikasi (`engine_writer_dan_signals_roundtrip` lulus di `bot_test`;
+    `bot-web` melaporkan `db_connected: true`). Menunggu perbandingan jumlah order DB vs riwayat Bybit setelah
+    trade demo pertama berjalan.
+- [x] **2B.2 Pemeriksa order yang tidak dikenal bot.** Tiap 5 menit, bandingkan order 24 jam terakhir di bursa dengan
       tabel `orders`, lalu beri peringatan tanpa membatalkan atau menjual.
   - Mengapa: order yang terkirim tepat sebelum crash bisa tidak tercatat. Strategi juga mengklaim order luar di
     BTCUSDT (`external_order_instrument_ids`), sehingga order manual di akun yang sama ikut dibatalkan saat bot
     menutup posisi. Bergantung pada 2B.1.
   - Lulus bila: satu order manual di akun demo terdeteksi dalam 5 menit dan hanya dilaporkan sekali.
+  - Terbukti di Bybit Demo (2 Jan 2027): `crates/bot-engine/src/order_audit.rs` berjalan bersama `bot-engine`
+    (fallback otomatis `open_only=true` saat riwayat terminal Demo tidak tersedia), mendeteksi order BTCUSDT
+    tidak dikenal di DB (termasuk order historis manual/probe `2381613069181914368`, `2381669356154391808`,
+    `P2A4-BUY-*`, dll.) dalam ~35 detik tanpa membatalkan atau menjual, serta lulus tes unit deduplikasi satu kali.
 - [ ] **2B.3 Pengawas terpisah, layanan, dan cadangan.**
   - Mengapa: heartbeat Telegram berjalan di dalam proses engine, jadi ikut mati bersamanya. Berhentinya pesan mudah
     terlewat.
@@ -373,26 +393,36 @@ Kerjakan berurutan. Semua butir masuk baris "Berisiko" di `AGENTS.md`: tes yang 
     terakhir, tanpa `.env`.
   - Lulus bila: engine dimatikan paksa saat memegang posisi, peringatan datang paling lama 3 menit, layanan menyala
     sendiri, dan satu cadangan berhasil dipulihkan ke DB uji.
+  - Status kode & uji (2 Jan 2027): `heartbeat.txt` di `strategy.rs`, `bot-watchdog` (terbukti live mengirim
+    `PERINGATAN` saat file belum ada lalu `PULIH` saat `state/heartbeat.txt` muncul), unit systemd + timer di
+    `deploy/`, dan `deploy/backup.sh` (bug `pipefail` saat arsip `state/` belum ada diperbaiki; pemulihan DB
+    ke `bot_restore_test` lulus 7 tabel + 2 migrasi; pengecualian `.env` di tar terverifikasi) selesai. Menunggu
+    pemasangan unit systemd (`sudo`), uji `kill -9` saat pegang posisi, dan Telegram (opsional).
   - Batas: pengawas di mesin yang sama tidak bisa memberi kabar bila mesinnya mati.
   - Host (keputusan 31 Des 2026): engine dikembangkan dan dijalankan di mesin lokal ini, bukan di VPS 1,9 GB.
     Terverifikasi: Linux CachyOS `7.4.0-6-cachyos` x86_64, AMD Ryzen 7 170 (8 inti/16 thread), RAM 14 GiB + swap
     14 GiB (sekitar 8,4 GiB tersedia), NVMe 220G (102G bebas), systemd 263, Docker 29.10.2 dengan `postgres:17`,
     `prometheus:v3.5.0`, dan `grafana:12.4.0` sudah berjalan, `chrony` sinkron (selisih sekitar 0,02 ms).
-  - Pembaruan host (2 Jan 2027): lingkungan dev juga disiapkan di Fedora Linux 45
+  - Pembaruan host (2 Jan 2027): lingkungan dev aktif di Fedora Linux 45
     (`kernel-7.3.11-300.fc45.x86_64`, Ryzen 7 170, 16 thread, RAM 14 GiB + swap 8,0 GiB, disk bebas ~171G);
-    Docker `29.10.2` + Compose `5.8.1` aktif (`docker compose up -d` menunggu password di `.env`).
+    Docker `29.10.2` + Compose `5.8.1` aktif (`postgres:17`, `prometheus:v3.5.0`, `grafana:12.4.0` berjalan).
 - [ ] **2B.4 `docs/OPERASI.md`.** Cara memasang, memeriksa, menutup posisi manual saat bot mati, memulihkan cadangan, dan
       menyalakan bot lagi setelah kill switch. Sekarang mematikan kill switch berarti menghapus file state, yang juga
       menghapus modal awal; sediakan perintah khusus pemilik yang mencatat titik awal barunya.
   - Lulus bila: pemilik mengikuti dokumen itu sekali di demo tanpa bantuan.
+  - Status kode & uji (2 Jan 2027): `docs/OPERASI.md` (perintah `DROP/CREATE DATABASE` §6 diperbaiki menjadi dua
+    `-c` agar tidak gagal dalam blok transaksi) dan `bot-reset-kill` selesai serta lulus smoke test sementara
+    (menolak tanpa `--confirm`, mereset `killed=false` dan menjaga `accrued_sell_tax`). Menunggu pemilik mencoba
+    daftar periksa demo sekali.
 - [ ] **2B.5 Akun demo khusus.** Jangan memakai kunci demo yang sama dengan `bybit-bot.py`: saldo dan ordernya tercampur,
       dan uji "tidak ada order ganda" menjadi tidak sah. Ekuitas menghitung semua USDT dan BTC di akun, jadi BTC bawaan
       akun demo ikut menggerakkan batas rugi.
   - Lulus bila: hanya satu bot memakai kunci itu, dan saldo BTC nol sebelum start pertama.
   - Keputusan 31 Des 2026: kunci demo bot Rust terpisah dari kunci VPS bot Python, dan bot Rust berjalan di mesin
     lokal (spesifikasi di 2B.3).
-  - Catatan (2 Jan 2027): `probe_demo_stop --verify-only` mendeteksi sisa debu `0.00000177` BTC (bukan nol
-    tepat) pada akun demo; periksa ambang debu/pembersihan sebelum hitungan 4 minggu dimulai.
+  - Catatan (2 Jan 2027): akun demo saat ini juga menunjukkan sisa aset/order historis koin lain (ETH, STRK, SOL, NEAR,
+    PUMP, VVV; `external=52` pada log rekonsiliasi Nautilus) serta sisa debu `0.00000092` BTC. Perlu akun/subaccount
+    demo bersih sebelum hitungan 4 minggu dimulai.
 
 ### Syarat lulus Fase 2
 
@@ -403,8 +433,9 @@ Kerjakan berurutan. Semua butir masuk baris "Berisiko" di `AGENTS.md`: tes yang 
 ## Fase 3 — Lab riset ML dan AI agent (bisa paralel dengan Fase 2)
 
 - [ ] Fitur dihitung di Rust (`bot-core`) dan ditulis ke Parquet, supaya Python dan bot live memakai rumus sama.
-      Sebagian: `bot_core::features::compute_v2` (17 fitur, tes unit lulus). Belum ada penulis Parquet
-      (`crates/bot-ml`) dan tes paritas terhadap Python.
+      Sebagian: `bot_core::features::compute_v2` (17 fitur, bug seed `NaN` bar 0 pada `rsi_14` diperbaiki 2 Jan
+      2027 agar sama dengan Polars `train_example.py`, 17/17 fitur cocok dalam presisi `f64`). Belum ada penulis
+      Parquet (`crates/bot-ml`).
 - [x] `research/train_example.py` diperluas (ML v2): 17 fitur `v2` (opsi `baseline`), walk-forward
       ber-embargo (`HORIZON = EMBARGO = 4`), biaya `0.1%`/order (`0.2%` round-trip), Optuna deterministik
       dengan batas percobaan (`MAX_N_TRIALS = 50`), 20% data terakhir terkunci sebagai holdout default
@@ -416,13 +447,19 @@ Kerjakan berurutan. Semua butir masuk baris "Berisiko" di `AGENTS.md`: tes yang 
       `records_trial_in_db`; agen LLM tidak dijalankan; `bot-agent` keluar dari
       `default-members` karena bergantung pada `bot-engine`). Opsional: alat diekspos sebagai server MCP
       dengan `rmcp`.
-- [ ] **3.1 Batas data berdasarkan tanggal.** Data BTCUSDT sampai 28 Des 2026 sudah dipakai dalam riset versi Python,
+- [x] **3.1 Batas data berdasarkan tanggal.** Data BTCUSDT sampai 28 Des 2026 sudah dipakai dalam riset versi Python,
       termasuk uji akhir 23 Nov 2025 sampai 28 Des 2026. Karena itu holdout 20% terakhir di repo ini bukan bukti baru.
       Batas 20% juga bergeser setiap kali data bertambah.
   - File: `crates/bot-agent/src/lab.rs`, `research/train_example.py`.
   - Lulus bila: agen dan tuning hanya melihat data sebelum 23 Nov 2025 00:00 UTC (batas yang sama dengan versi
     Python), dan menambah lilin baru tidak mengubah batas itu. CSV sekarang baru mulai 27 Des 2024, jadi unduh
     rentang yang lebih panjang lebih dulu.
+  - Terbukti (2 Jan 2027): batas tetap `2025-11-23T00:00:00Z` diterapkan dan identik di
+    `crates/bot-agent/src/lab.rs` (`TRAIN_CUTOFF_NS = 1_763_856_000_000_000_000`) serta
+    `research/train_example.py` (`TRAIN_CUTOFF_MS = 1_763_856_000_000`). Histori panjang
+    `data/BTCUSDT_1h_full.csv` (48.164 bar kontinu `2021-07-05T12:00Z` s.d. `2027-01-02T07:00Z`, 0 celah,
+    38.436 bar sebelum batas / 38.360 sampel berfitur) telah diunduh dan diuji invariansi splitnya;
+    `data/BTCUSDT_1h.csv` dibiarkan utuh untuk grafik dashboard.
 - [ ] **3.2 Pakai hasil uji maju dari `bybit-bot.py`.** Tiga aturan BTCUSDT sudah didaftarkan sebelum datanya ada: EMA
       20/100 (4 jam), breakout 20/10 (harian), dan breakout 100/50 (4 jam). Rentang uji 31 Des 2026 sampai 31 Mar 2027,
       dinilai sekali, paling cepat 1 Apr 2027.

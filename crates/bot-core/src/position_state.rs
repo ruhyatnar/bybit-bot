@@ -273,10 +273,26 @@ fn is_dust(qty: f64, current_price: f64, dust_usdt: f64, min_qty: f64) -> bool {
     positive(current_price) && qty * current_price < dust_usdt
 }
 
-fn stop_is_valid(stop: &ExchangeStop, qty: f64, saved: &OpenPositionState) -> bool {
+fn stop_is_valid(
+    stop: &ExchangeStop,
+    qty: f64,
+    saved: &OpenPositionState,
+    dust_usdt: f64,
+    min_qty: f64,
+) -> bool {
+    // Sisa di bawah satu lot minimum (min_qty) dan bernilai debu tidak bisa dipasang sebagai stop;
+    // jangan batalkan dan kirim ulang stop yang identik setiap restart pada posisi kecil.
+    let uncovered = qty - stop.qty;
+    let sub_lot_gap = min_qty.is_finite()
+        && min_qty > 0.0
+        && dust_usdt.is_finite()
+        && dust_usdt > 0.0
+        && uncovered >= 0.0
+        && uncovered < min_qty
+        && uncovered * saved.stop_price < dust_usdt;
     positive(stop.qty)
         && positive(stop.trigger_price)
-        && stop.qty >= qty * (1.0 - STOP_QTY_TOLERANCE)
+        && (stop.qty >= qty * (1.0 - STOP_QTY_TOLERANCE) || sub_lot_gap)
         && (stop.trigger_price - saved.stop_price).abs() <= saved.stop_price * STOP_PRICE_TOLERANCE
 }
 
@@ -317,7 +333,7 @@ pub fn reconcile_startup(
         };
     }
 
-    let valid = |s: &&ExchangeStop| stop_is_valid(s, exchange_base_qty, saved);
+    let valid = |s: &&ExchangeStop| stop_is_valid(s, exchange_base_qty, saved, dust_usdt, min_qty);
     let keep = saved
         .stop_order_id
         .as_ref()
@@ -438,6 +454,54 @@ mod tests {
                 assert_eq!(state.stop_order_id.as_deref(), Some("new"));
             }
             other => panic!("harus Protected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn protected_keeps_stop_when_uncovered_gap_is_sub_lot_dust() {
+        let s = OpenPositionState {
+            qty: 0.000_499,
+            entry_price: 46_891.7,
+            stop_price: 45_953.9,
+            stop_order_id: Some("s1".into()),
+        };
+        // Gap 0.00000092 < min_qty 0.000001 meski > 0,1% dari posisi kecil (~$23).
+        match rec(
+            Some(&s),
+            0.000_499_92,
+            &[stop("s1", 0.000_499, 45_953.9)],
+            46_900.0,
+        ) {
+            ReconcileAction::Protected {
+                state,
+                cancel_extra_order_ids,
+            } => {
+                assert_eq!(state.stop_order_id.as_deref(), Some("s1"));
+                assert!(cancel_extra_order_ids.is_empty());
+            }
+            other => panic!("harus Protected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn oversized_min_qty_does_not_pass_as_protected_when_gap_is_above_dust() {
+        let s = OpenPositionState {
+            qty: 0.002,
+            entry_price: 50_000.0,
+            stop_price: 49_000.0,
+            stop_order_id: Some("s1".into()),
+        };
+        // Gap 0.0005 BTC (~$24.5 > dust $5) tidak boleh dianggap Protected walau min_qty diset kebesaran.
+        match reconcile_startup(
+            Some(&s),
+            0.002,
+            &[stop("s1", 0.0015, 49_000.0)],
+            50_000.0,
+            5.0,
+            0.001,
+        ) {
+            ReconcileAction::AttachStop { .. } => {}
+            other => panic!("harus AttachStop, bukan Protected: {other:?}"),
         }
     }
 
